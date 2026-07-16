@@ -1,0 +1,13 @@
+# Build outputs
+src/*.o
+src/quectel-CM
+src/quectel-qmi-proxy
+src/quectel-mbim-proxy
+src/quectel-atc-proxy
+src/quectel-qrtr-proxy
+src/libmnl/*.o
+
+# Local tooling and OS files
+build/
+.DS_Store
+Thumbs.db

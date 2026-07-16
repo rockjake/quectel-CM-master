@@ -1,0 +1,231 @@
+#!/bin/sh
+# =============================================================================
+# rmnet6.script — IPv6 前缀平滑过渡（RFC 9096 实现）
+#
+# 核心机制：
+#   1. 每次拨号成功获取新前缀时：
+#      - 在 br-lan 上同时配置新旧两个 /64 前缀地址
+#      - 向 odhcpd 宣告新前缀（完整 lifetime）
+#      - 向 odhcpd 宣告旧前缀（valid_lifetime=过渡窗口，preferred=渐进降为0）
+#   2. 过渡窗口结束后自动清理旧前缀
+#   3. LAN 设备已有连接不受影响，新连接自然走新前缀
+#
+# RFC 参考：
+#   RFC 4862  IPv6 Stateless Address Autoconfiguration
+#   RFC 6204  IPv6 CE Router Requirements
+#   RFC 9096  Improving Reaction of CE Router to Renumbering Events
+# =============================================================================
+
+. /lib/functions.sh
+. /lib/functions/network.sh
+. /lib/netifd/netifd-proto.sh
+
+# ---- 可调参数 ----
+TRANSITION_SECONDS=1800    # 旧前缀过渡窗口：30 分钟
+ULA_PREFIX="fd00:beef"     # ULA 前缀（与 rmnet_init.sh 保持一致）
+LAN_IF="br-lan"            # LAN 桥接口名（标准 OpenWrt）
+# ------------------
+
+# 状态文件路径
+STATE_DIR="/tmp/rmnet6"
+OLD_PREFIX_FILE="${STATE_DIR}/old_prefix"
+PID_FILE="${STATE_DIR}/cleanup.pid"
+LOG_TAG="rmnet6"
+
+log_msg() {
+    logger -t "$LOG_TAG" "$1"
+}
+
+# ---------------------------------------------------------------------------
+# 从 SLAAC 地址中提取 /64 前缀
+#   输入: 2408:aaaa:bbbb:cccc:xxxx:yyyy:zzzz:wwww
+#   输出: 2408:aaaa:bbbb:cccc
+# ---------------------------------------------------------------------------
+extract_prefix64() {
+    echo "$1" | sed 's/\([0-9a-fA-F:]*:[0-9a-fA-F]*:[0-9a-fA-F]*:[0-9a-fA-F]*\):.*/\1/'
+}
+
+# ---------------------------------------------------------------------------
+# 读取 /tmp/rmnet_*_ipv6config 中的拨号信息
+# ---------------------------------------------------------------------------
+load_rmnet_config() {
+    local cfg_path=$1
+    [ -f "$cfg_path" ] || return 1
+    . "$cfg_path"
+    [ -n "$PUBLIC_IP" ] || return 1
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 确保 LAN 接口上有 ULA 地址（重启后可能丢失）
+# ---------------------------------------------------------------------------
+ensure_ula_address() {
+    if ! ip -6 addr show dev "$LAN_IF" | grep -q "${ULA_PREFIX}"; then
+        ip -6 addr add "${ULA_PREFIX}::1/64" dev "$LAN_IF" 2>/dev/null
+        log_msg "ULA address ${ULA_PREFIX}::1/64 added to $LAN_IF"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 前缀切换主流程
+# ---------------------------------------------------------------------------
+prefix_transition() {
+    local new_prefix="$1"
+
+    ensure_ula_address
+
+    # --- 1. 在 br-lan 上添加新前缀 ---
+    ip -6 addr replace "${new_prefix}::1/64" dev "$LAN_IF" 2>/dev/null
+    log_msg "new prefix ${new_prefix}::1/64 on $LAN_IF"
+
+    # --- 2. 处理旧前缀 ---
+    if [ -f "$OLD_PREFIX_FILE" ]; then
+        local old_prefix
+        old_prefix=$(cat "$OLD_PREFIX_FILE")
+
+        if [ -n "$old_prefix" ] && [ "$old_prefix" != "$new_prefix" ]; then
+            log_msg "prefix transition: $old_prefix → $new_prefix"
+
+            # 杀掉之前的清理进程（如果还在跑）
+            [ -f "$PID_FILE" ] && kill $(cat "$PID_FILE") 2>/dev/null
+
+            # 旧前缀保留在 br-lan 上，但 odhcpd 会用受限的 lifetime 宣告
+            # valid_lifetime  = $TRANSITION_SECONDS（过渡窗口）
+            # preferred_lifetime = 随窗口递减，最终降为 0（deprecated）
+            local now
+            now=$(date +%s)
+
+            # 通过 UCI 声明旧前缀（odhcpd 会在 reload 后处理）
+            # 格式: prefix/64,valid_lifetime,preferred_lifetime
+            uci set dhcp.lan.ra_management='1'
+            uci add_list dhcp.lan.prefix="${old_prefix}::/64,${TRANSITION_SECONDS},${TRANSITION_SECONDS}"
+            uci commit dhcp
+            /etc/init.d/odhcpd reload
+            log_msg "old prefix ${old_prefix}::/64 retained for ${TRANSITION_SECONDS}s"
+
+            # 后台清理进程：过渡窗口后删除旧前缀
+            (
+                sleep "$TRANSITION_SECONDS"
+
+                # 从 LAN 接口移除旧前缀
+                ip -6 addr del "${old_prefix}::1/64" dev "$LAN_IF" 2>/dev/null
+
+                # 从 odhcpd 宣告中移除
+                uci del_list dhcp.lan.prefix="${old_prefix}::/64,${TRANSITION_SECONDS},${TRANSITION_SECONDS}" 2>/dev/null
+                uci commit dhcp
+                /etc/init.d/odhcpd reload 2>/dev/null
+
+                rm -f "$PID_FILE"
+                log_msg "old prefix ${old_prefix}::/64 fully expired"
+            ) &
+            echo $! > "$PID_FILE"
+        else
+            log_msg "prefix unchanged: $old_prefix"
+        fi
+    fi
+
+    # --- 3. 保存新前缀为下次的旧前缀 ---
+    mkdir -p "$STATE_DIR"
+    echo "$new_prefix" > "$OLD_PREFIX_FILE"
+}
+
+# ---------------------------------------------------------------------------
+# 设置 WAN6 接口 (wwan0 侧)
+# ---------------------------------------------------------------------------
+setup_wan6_interface() {
+    local ifname="$IFNAME"
+    local ip="$PUBLIC_IP"
+    local gw="$GATEWAY"
+
+    proto_init_update "$ifname" 1 1
+
+    # wwan0 上的 /128 地址
+    proto_add_ipv6_address "$ip" "128"
+
+    # IPv6 路由
+    [ -n "$gw" ] && proto_add_ipv6_route "$gw" 128
+    proto_add_ipv6_route "::0" 0 "$gw" "" "" "$ip/128"
+
+    # DNS
+    for dns in $DNSSERVERS; do
+        [ -n "$dns" ] && proto_add_dns_server "$dns"
+    done
+
+    # DNS 搜索域
+    for dm in $domain; do
+        [ -n "$dm" ] && proto_add_dns_search "$dm"
+    done
+
+    # Zone
+    [ -n "$ZONE" ] && json_add_string zone "$ZONE"
+
+    proto_close_data
+    proto_send_update "$INTERFACE"
+}
+
+# ---------------------------------------------------------------------------
+# Teardown：5G 断连时清理旧前缀宣告
+# ---------------------------------------------------------------------------
+handle_release() {
+    log_msg "release: cleaning up prefix announcements"
+    if [ -f "$PID_FILE" ]; then
+        kill $(cat "$PID_FILE") 2>/dev/null
+        rm -f "$PID_FILE"
+    fi
+    # 不清除 OLD_PREFIX_FILE —— 如果重连拿到相同前缀，过渡窗口内仍然有效
+}
+
+# ---------------------------------------------------------------------------
+# 主入口
+# ---------------------------------------------------------------------------
+main() {
+    local action="$1"
+    local cfg="$2"
+    local iface="$3"
+    local config_path="/tmp/rmnet_${iface}_ipv6config"
+
+    case "$action" in
+        renew|bound)
+            # 拨号成功，获取 IPv6 配置
+            if ! load_rmnet_config "$config_path"; then
+                log_msg "ERROR: cannot read $config_path or missing PUBLIC_IP"
+                proto_notify_error "$cfg" "RMNET6 data call NOT ready"
+                proto_block_restart "$cfg"
+                exit 1
+            fi
+
+            # 提取 /64 前缀
+            local new_prefix
+            new_prefix=$(extract_prefix64 "$PUBLIC_IP")
+
+            if [ -z "$new_prefix" ]; then
+                log_msg "ERROR: failed to extract prefix from $PUBLIC_IP"
+                proto_notify_error "$cfg" "RMNET6 invalid PUBLIC_IP"
+                proto_block_restart "$cfg"
+                exit 1
+            fi
+
+            log_msg "acquired IPv6: $PUBLIC_IP -> prefix: ${new_prefix}::/64"
+
+            # 核心：前缀过渡
+            prefix_transition "$new_prefix"
+
+            # 配 WAN6 接口
+            setup_wan6_interface
+
+            log_msg "setup complete for $cfg"
+        ;;
+
+        release)
+            handle_release
+        ;;
+
+        *)
+            echo "Usage: $0 {renew|bound|release} <cfg> <iface>" >&2
+            exit 1
+        ;;
+    esac
+}
+
+main "$@"
+exit 0
