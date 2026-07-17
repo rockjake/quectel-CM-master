@@ -13,7 +13,7 @@
 #define _UTILS_H_
 
 #include <stddef.h>
-#include <glob.h>
+#include <sys/types.h>
 
 struct listnode
 {
@@ -49,6 +49,7 @@ int epoll_register(int  epoll_fd, int  fd, unsigned int events);
 int epoll_deregister(int  epoll_fd, int  fd);
 const char * get_time(void);
 unsigned long clock_msec(void);
-pid_t getpid_by_pdp(int, const char*);
+pid_t getpid_by_pdp(int pdp, const char *program_name);
+void copy_string(char *dest, const char *src, size_t dest_size);
 
 #endif

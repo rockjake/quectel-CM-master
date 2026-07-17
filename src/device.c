@@ -24,6 +24,7 @@
 #include <net/if.h>
 #include <time.h>
 #include <pthread.h>
+#include <poll.h>
 
 #include "QMIThread.h"
 #include "ethtool-copy.h"
@@ -41,6 +42,10 @@
 #define CM_INVALID_VAL (~((int)0))
 
 static int RDNIS_MODEL = 0;
+static pthread_t s_usbmon_thread;
+static volatile int s_usbmon_stop;
+static int s_usbmon_thread_started;
+static int s_usbmon_fd_valid;
 
 /* get first line from file 'fname'
  * And convert the content into a hex number, then return this number */
@@ -684,10 +689,23 @@ static void *catch_log(void *arg)
 
     snprintf(filter, sizeof(filter), ":%d:%03d:", profile->usb_dev.busnum, profile->usb_dev.devnum);
 
-    while(1) {
+    while (!s_usbmon_stop) {
+        struct pollfd pollfd = {profile->usbmon_fd, POLLIN, 0};
+        int poll_ret = poll(&pollfd, 1, 500);
+
+        if (poll_ret < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (poll_ret == 0)
+            continue;
+        if ((pollfd.revents & POLLIN) == 0)
+            break;
+
         nreads = read(profile->usbmon_fd, tbuff + tsize, sizeof(tbuff) - tsize - 1);
         if (nreads <= 0) {
-            if (nreads == -1 && errno == EINTR)
+            if (nreads == -1 && (errno == EINTR || errno == EAGAIN))
                 continue;
             break;
         }
@@ -709,8 +727,10 @@ static void *catch_log(void *arg)
 int ql_capture_usbmon_log(PROFILE_T *profile, const char *log_path)
 {
     char usbmon_path[256];
-    pthread_t pt;
-    pthread_attr_t attr;
+    FILE *devices_fp;
+    char copy_buf[4096];
+    size_t bytes_read;
+    int ret;
 
     if (access("/sys/module/usbmon", F_OK)) {
         dbg_time("usbmon is not load, please execute \"modprobe usbmon\" or \"insmod usbmon.ko\"");
@@ -723,34 +743,62 @@ int ql_capture_usbmon_log(PROFILE_T *profile, const char *log_path)
     }
 
     snprintf(usbmon_path, sizeof(usbmon_path), "/sys/kernel/debug/usb/usbmon/%du", profile->usb_dev.busnum);
-    profile->usbmon_fd = open(usbmon_path, O_RDONLY);
+    profile->usbmon_fd = open(usbmon_path, O_RDONLY | O_NONBLOCK);
     if (profile->usbmon_fd < 0) {
         dbg_time("open %s error(%d) (%s)", usbmon_path, errno, strerror(errno));
         return -1;
     }
-
-    snprintf(usbmon_path, sizeof(usbmon_path), "cat /sys/kernel/debug/usb/devices >> %s", log_path);
-    if (system(usbmon_path) == -1) {};
+    s_usbmon_fd_valid = 1;
 
     profile->usbmon_logfile_fp = fopen(log_path, "wb");
     if (!profile->usbmon_logfile_fp) {
       dbg_time("open %s error(%d) (%s)", log_path, errno, strerror(errno));
       close(profile->usbmon_fd);
       profile->usbmon_fd = -1;
+      s_usbmon_fd_valid = 0;
       return -1;
     }
 
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    devices_fp = fopen("/sys/kernel/debug/usb/devices", "rb");
+    if (devices_fp) {
+        while ((bytes_read = fread(copy_buf, 1, sizeof(copy_buf), devices_fp)) > 0) {
+            if (fwrite(copy_buf, 1, bytes_read, profile->usbmon_logfile_fp) != bytes_read)
+                break;
+        }
+        fclose(devices_fp);
+        fflush(profile->usbmon_logfile_fp);
+    }
 
-    pthread_create(&pt, &attr, catch_log, (void *)profile);
+    s_usbmon_stop = 0;
+    ret = pthread_create(&s_usbmon_thread, NULL, catch_log, (void *)profile);
+    if (ret != 0) {
+        dbg_time("pthread_create usbmon logger failed: %d", ret);
+        fclose(profile->usbmon_logfile_fp);
+        profile->usbmon_logfile_fp = NULL;
+        close(profile->usbmon_fd);
+        profile->usbmon_fd = -1;
+        s_usbmon_fd_valid = 0;
+        return -1;
+    }
+    s_usbmon_thread_started = 1;
 
     return 0;
 }
 
 void ql_stop_usbmon_log(PROFILE_T *profile) {
-    if (profile->usbmon_fd > 0)
+    if (s_usbmon_thread_started) {
+        s_usbmon_stop = 1;
+        pthread_join(s_usbmon_thread, NULL);
+        s_usbmon_thread_started = 0;
+    }
+
+    if (s_usbmon_fd_valid) {
         close(profile->usbmon_fd);
-    if (profile->usbmon_logfile_fp)
+        profile->usbmon_fd = -1;
+        s_usbmon_fd_valid = 0;
+    }
+    if (profile->usbmon_logfile_fp) {
         fclose(profile->usbmon_logfile_fp);
+        profile->usbmon_logfile_fp = NULL;
+    }
 }

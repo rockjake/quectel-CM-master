@@ -654,14 +654,21 @@ int at_open(int fd, ATUnsolHandler h, int proxy)
     s_smsPDU = NULL;
     sp_response = NULL;
     
-    pthread_attr_init (&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    ret = pthread_attr_init(&attr);
+    if (ret != 0)
+        return -1;
+
+    ret = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (ret != 0) {
+        pthread_attr_destroy(&attr);
+        return -1;
+    }
 
     ret = pthread_create(&s_tid_reader, &attr, readerLoop, NULL);
+    pthread_attr_destroy(&attr);
 
-    if (ret < 0) {
-        LOGE("readerLoop create fail!");
-        perror ("pthread_create\n");
+    if (ret != 0) {
+        LOGE("readerLoop create fail: %s", strerror(ret));
         return -1;
     }
 

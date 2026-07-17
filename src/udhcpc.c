@@ -34,8 +34,7 @@ static int ql_system(const char *shell_cmd) {
 static void ifc_init_ifr(const char *name, struct ifreq *ifr)
 {
     memset(ifr, 0, sizeof(struct ifreq));
-    no_trunc_strncpy(ifr->ifr_name, name, IFNAMSIZ);
-    ifr->ifr_name[IFNAMSIZ - 1] = 0;
+    copy_string(ifr->ifr_name, name, IFNAMSIZ);
 }
 
 static void ql_set_mtu(const char *ifname, int ifru_mtu) {
