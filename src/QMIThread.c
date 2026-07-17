@@ -650,22 +650,36 @@ int QmiThreadSendQMITimeout(PQCQMIMSG pRequest, PQCQMIMSG *ppResponse, unsigned 
     s_pResponse = NULL;
 
     ret = qmidev_send(pRequest);
-    if (ret == 0) {
-        ret = pthread_cond_timeout_np(&cm_command_cond, &cm_command_mutex, msecs);
-        if (!ret) {
-            if (s_pResponse && ppResponse) {
-                *ppResponse = s_pResponse;
-            }
-            else if (s_pResponse) {
-                free(s_pResponse);
-                s_pResponse = NULL;
-            }
-            else {
-                dbg_time("%s message null", funcname);
-                ret = -EINVAL;
-            }
-        } else {
-            dbg_time("%s message timeout", funcname);
+    if (ret != 0) {
+        free(s_pRequest);
+        s_pRequest = NULL;
+        pthread_mutex_unlock(&cm_command_mutex);
+        return ret;
+    }
+
+    ret = pthread_cond_timeout_np(&cm_command_cond, &cm_command_mutex, msecs);
+    if (!ret) {
+        if (s_pResponse && ppResponse) {
+            *ppResponse = s_pResponse;
+            s_pResponse = NULL;
+        }
+        else if (s_pResponse) {
+            free(s_pResponse);
+            s_pResponse = NULL;
+        }
+        else {
+            dbg_time("%s message null", funcname);
+            ret = -EINVAL;
+        }
+    } else {
+        dbg_time("%s message timeout", funcname);
+        if (s_pRequest) {
+            free(s_pRequest);
+            s_pRequest = NULL;
+        }
+        if (s_pResponse) {
+            free(s_pResponse);
+            s_pResponse = NULL;
         }
     }
 
@@ -677,9 +691,10 @@ int QmiThreadSendQMITimeout(PQCQMIMSG pRequest, PQCQMIMSG *ppResponse, unsigned 
 void QmiThreadRecvQMI(PQCQMIMSG pResponse) {
     pthread_mutex_lock(&cm_command_mutex);
     if (pResponse == NULL) {
-        if (s_pRequest) {
+        if (s_pRequest || s_pResponse) {
             free(s_pRequest);
             s_pRequest = NULL;
+            free(s_pResponse);
             s_pResponse = NULL;
             pthread_cond_signal(&cm_command_cond);
         }
@@ -2146,7 +2161,7 @@ static int requestGetProfile(PROFILE_T *profile) {
 
 _re_check:
     pRequest = ComposeQMUXMsg(QMUX_TYPE_WDS, QMIWDS_GET_PROFILE_LIST_REQ, WdsGetProfileListReqSend, profile);
-    err = QmiThreadSendQMI(pRequest, &pResponse);s_pResponse = malloc(le16_to_cpu(pResponse->QMIHdr.Length) + 1);
+    err = QmiThreadSendQMI(pRequest, &pResponse);
     qmi_rsp_check_and_return();
     
     pProfileList = (PQMIWDS_PROFILELIST)GetTLV(&pResponse->MUXMsg.QMUXMsgHdr, 0x01);

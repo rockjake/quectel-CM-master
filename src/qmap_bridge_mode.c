@@ -381,7 +381,7 @@ static int ql_mbim_usb_vlan_mode_detect(PROFILE_T *profile) {
     if (!access(tmp, F_OK)) {
         profile->qmap_mode = 4;
         profile->muxid = profile->pdp;
-        no_trunc_strncpy(profile->qmapnet_adapter, tmp + strlen("/sys/class/net/"), sizeof(profile->qmapnet_adapter) - 1);
+        copy_string(profile->qmapnet_adapter, tmp + strlen("/sys/class/net/"), sizeof(profile->qmapnet_adapter));
 
         dbg_time("mbim_qmap_mode = %d, vlan_id = 0x%02x, qmap_netcard = %s",
             profile->qmap_mode, profile->muxid, profile->qmapnet_adapter);

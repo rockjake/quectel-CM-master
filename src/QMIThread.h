@@ -390,7 +390,6 @@ extern void update_resolv_conf(int iptype, const char *ifname, const char *dns1,
 void update_ipv4_address(const char *ifname, const char *ip, const char *gw, unsigned prefix);
 void update_ipv6_address(const char *ifname, const char *ip, const char *gw, unsigned prefix);
 int reattach_driver(PROFILE_T *profile);
-extern void no_trunc_strncpy(char *dest, const char *src, size_t dest_size);
 
 enum
 {
