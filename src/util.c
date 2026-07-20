@@ -11,6 +11,8 @@
 
 #include <sys/time.h>
 #include <net/if.h>
+#include <dirent.h>
+#include <limits.h>
 typedef unsigned short sa_family_t;
 #include <linux/un.h>
 
@@ -135,11 +137,11 @@ int pthread_cond_timeout_np(pthread_cond_t *cond, pthread_mutex_t * mutex, unsig
 }
 
 const char * get_time(void) {
-    static char time_buf[128];
+    static __thread char time_buf[32];
     struct timeval  tv;
     time_t time;
     suseconds_t millitm;
-    struct tm *ti;
+    struct tm ti;
 
     gettimeofday (&tv, NULL);
 
@@ -151,8 +153,14 @@ const char * get_time(void) {
         millitm = 0;
     }
 
-    ti = localtime(&time);
-    sprintf(time_buf, "%02d-%02d_%02d:%02d:%02d:%03d", ti->tm_mon+1, ti->tm_mday, ti->tm_hour, ti->tm_min, ti->tm_sec, (int)millitm);
+    if (localtime_r(&time, &ti) == NULL) {
+        time_buf[0] = '\0';
+        return time_buf;
+    }
+
+    snprintf(time_buf, sizeof(time_buf), "%02d-%02d_%02d:%02d:%02d:%03d",
+        ti.tm_mon + 1, ti.tm_mday, ti.tm_hour, ti.tm_min, ti.tm_sec,
+        (int)millitm);
     return time_buf;
 }
 
@@ -165,37 +173,62 @@ unsigned long clock_msec(void)
 
 FILE *logfilefp = NULL;
 
+static void free_dns_info(char **dns_info, size_t dns_count)
+{
+    size_t i;
+
+    for (i = 0; i < dns_count; i++)
+        free(dns_info[i]);
+    free(dns_info);
+}
+
 void update_resolv_conf(int iptype, const char *ifname, const char *dns1, const char *dns2) {
     const char *dns_file = "/etc/resolv.conf";
     FILE *dns_fp;
     char dns_line[256];
-    #define MAX_DNS 16
-    char *dns_info[MAX_DNS];
+    char **dns_info = NULL;
     char dns_tag[64];
     int dns_match = 0;
-    int i;
+    size_t dns_count = 0;
+    size_t dns_capacity = 0;
 
     snprintf(dns_tag, sizeof(dns_tag), "# IPV%d %s", iptype, ifname);
 
-    for (i = 0; i < MAX_DNS; i++)
-        dns_info[i] = NULL;
-    
     dns_fp = fopen(dns_file, "r");
     if (dns_fp) {
-        i = 0;    
-        dns_line[sizeof(dns_line)-1] = '\0';
-        
-        while((fgets(dns_line, sizeof(dns_line)-1, dns_fp)) != NULL) {
-            if ((strlen(dns_line) > 1) && (dns_line[strlen(dns_line) - 1] == '\n'))
-                dns_line[strlen(dns_line) - 1] = '\0';
+        while (fgets(dns_line, sizeof(dns_line), dns_fp) != NULL) {
+            size_t line_len = strlen(dns_line);
+
+            if (line_len > 0 && dns_line[line_len - 1] == '\n')
+                dns_line[--line_len] = '\0';
             //dbg_time("%s", dns_line);
             if (strstr(dns_line, dns_tag)) {
                 dns_match++;
                 continue;
             }
-            dns_info[i++] = strdup(dns_line);
-            if (i == MAX_DNS)
-                break;
+
+            if (dns_count == dns_capacity) {
+                size_t new_capacity = dns_capacity ? dns_capacity * 2 : 16;
+                char **new_info = realloc(dns_info, new_capacity * sizeof(*new_info));
+
+                if (new_info == NULL) {
+                    dbg_time("realloc resolv.conf lines failed");
+                    fclose(dns_fp);
+                    free_dns_info(dns_info, dns_count);
+                    return;
+                }
+                dns_info = new_info;
+                dns_capacity = new_capacity;
+            }
+
+            dns_info[dns_count] = strdup(dns_line);
+            if (dns_info[dns_count] == NULL) {
+                dbg_time("strdup resolv.conf line failed");
+                fclose(dns_fp);
+                free_dns_info(dns_info, dns_count);
+                return;
+            }
+            dns_count++;
         }
 
         fclose(dns_fp);
@@ -205,8 +238,10 @@ void update_resolv_conf(int iptype, const char *ifname, const char *dns1, const 
         return;
     }
     
-    if (dns1 == NULL && dns_match == 0)
+    if (dns1 == NULL && dns_match == 0) {
+        free_dns_info(dns_info, dns_count);
         return;
+    }
 
     dns_fp = fopen(dns_file, "w");
     if (dns_fp) {
@@ -215,7 +250,7 @@ void update_resolv_conf(int iptype, const char *ifname, const char *dns1, const 
         if (dns2)
             fprintf(dns_fp, "nameserver %s %s\n", dns2, dns_tag);
         
-        for (i = 0; i < MAX_DNS && dns_info[i]; i++)
+        for (size_t i = 0; i < dns_count; i++)
             fprintf(dns_fp, "%s\n", dns_info[i]);
         fclose(dns_fp);
     }
@@ -223,64 +258,104 @@ void update_resolv_conf(int iptype, const char *ifname, const char *dns1, const 
         dbg_time("fopen %s fail, errno:%d (%s)", dns_file, errno, strerror(errno));
     }
 
-    for (i = 0; i < MAX_DNS && dns_info[i]; i++)
-        free(dns_info[i]);
+    free_dns_info(dns_info, dns_count);
 }
 
-pid_t getpid_by_pdp(int pdp, const char* program_name)
+static int cmdline_matches(const char *cmdline, size_t cmdline_len,
+    const char *program_name, const char *pdp_arg)
 {
-    glob_t gt;
-    int ret;
-    char filter[16];
-    pid_t pid;
+    const char *cmdline_end = cmdline + cmdline_len;
+    const char *arg_end;
+    const char *program;
+    size_t program_len = strlen(program_name);
+    size_t pdp_arg_len = strlen(pdp_arg);
 
-    snprintf(filter, sizeof(filter), "-n %d", pdp);
-    ret = glob("/proc/*/cmdline", GLOB_NOSORT, NULL, &gt);
-    if (ret != 0) {
-        dbg_time("glob error, errno = %d(%s)", errno, strerror(errno));
-		return -1;
-    } else {
-        int i = 0, fd = -1;
-        ssize_t nreads;
-        char cmdline[512] = {0};
+    arg_end = memchr(cmdline, '\0', cmdline_len);
+    if (arg_end == NULL)
+        return 0;
 
-		for (i = 0; i < (int)gt.gl_pathc; i++) {
-            memset(cmdline, 0, sizeof(cmdline));
-            fd = open(gt.gl_pathv[i], O_RDONLY);
-            if (fd == -1) {
-                dbg_time("open %s failed, errno = %d(%s)", gt.gl_pathv[i], errno, strerror(errno));
-                globfree(&gt);
-                return -1;
-            }
-            
-            nreads = read(fd, cmdline, sizeof(cmdline) - 1);
-            close(fd);
-            if (nreads > 0) {
-                int pos = 0;
-                cmdline[nreads] = '\0';
-                while (pos < nreads) {
-                    if (cmdline[pos] == '\0')
-                        cmdline[pos] = ' ';  // space
-                    pos++;
-                }
-                // printf("%s\n", cmdline);
-            }
+    program = strrchr(cmdline, '/');
+    program = program ? program + 1 : cmdline;
+    if ((size_t)(arg_end - program) != program_len ||
+        memcmp(program, program_name, program_len) != 0)
+        return 0;
 
-            if (strstr(cmdline, program_name) && strstr(cmdline, filter)) {
-                int parsed_pid;
+    cmdline = arg_end + 1;
+    while (cmdline < cmdline_end) {
+        arg_end = memchr(cmdline, '\0', (size_t)(cmdline_end - cmdline));
+        if (arg_end == NULL)
+            arg_end = cmdline_end;
 
-                dbg_time("%s: %s", gt.gl_pathv[i], cmdline);
-                if (sscanf(gt.gl_pathv[i], "/proc/%d/cmdline", &parsed_pid) != 1)
-                    continue;
-                pid = (pid_t)parsed_pid;
-                globfree(&gt);
-                
-                return pid;
-            }
+        if ((size_t)(arg_end - cmdline) == 2 &&
+            memcmp(cmdline, "-n", 2) == 0) {
+            const char *value = arg_end + 1;
+            const char *value_end;
+
+            if (value >= cmdline_end)
+                return 0;
+            value_end = memchr(value, '\0', (size_t)(cmdline_end - value));
+            if (value_end == NULL)
+                value_end = cmdline_end;
+
+            return (size_t)(value_end - value) == pdp_arg_len &&
+                memcmp(value, pdp_arg, pdp_arg_len) == 0;
+        }
+
+        cmdline = arg_end < cmdline_end ? arg_end + 1 : cmdline_end;
+    }
+
+    return 0;
+}
+
+pid_t getpid_by_pdp(int pdp, const char *program_name)
+{
+    DIR *proc_dir;
+    struct dirent *entry;
+    char pdp_arg[16];
+
+    if (program_name == NULL || *program_name == '\0')
+        return -1;
+
+    snprintf(pdp_arg, sizeof(pdp_arg), "%d", pdp);
+    proc_dir = opendir("/proc");
+    if (proc_dir == NULL) {
+        dbg_time("opendir /proc failed, errno = %d (%s)", errno, strerror(errno));
+        return -1;
+    }
+
+    while ((entry = readdir(proc_dir)) != NULL) {
+        char *pid_end;
+        long parsed_pid;
+        char cmdline_path[PATH_MAX];
+        char cmdline[4096];
+        ssize_t nread;
+        int fd;
+
+        errno = 0;
+        parsed_pid = strtol(entry->d_name, &pid_end, 10);
+        if (errno != 0 || *entry->d_name == '\0' || *pid_end != '\0' ||
+            parsed_pid <= 0 || parsed_pid > INT_MAX)
+            continue;
+
+        snprintf(cmdline_path, sizeof(cmdline_path), "/proc/%s/cmdline",
+            entry->d_name);
+        fd = open(cmdline_path, O_RDONLY | O_CLOEXEC);
+        if (fd == -1)
+            continue;
+
+        do {
+            nread = read(fd, cmdline, sizeof(cmdline));
+        } while (nread < 0 && errno == EINTR);
+        close(fd);
+
+        if (nread > 0 && cmdline_matches(cmdline, (size_t)nread,
+                program_name, pdp_arg)) {
+            closedir(proc_dir);
+            return (pid_t)parsed_pid;
         }
     }
 
-    globfree(&gt);
+    closedir(proc_dir);
     return -1;
 }
 
@@ -341,13 +416,15 @@ void ql_set_driver_qmap_setting(PROFILE_T *profile, QMAP_SETTING *qmap_settings)
     close(ifc_ctl_sock);	
 }
 
-void no_trunc_strncpy(char *dest, const char *src, size_t dest_size)
+void copy_string(char *dest, const char *src, size_t dest_size)
 {
-    size_t i = 0;
+    size_t i;
 
-    for (i = 0; i < dest_size && *src; i++) {
-        *dest++ = *src++;
-    }
+    if (dest_size == 0)
+        return;
 
-    *dest = 0;
+    for (i = 0; i + 1 < dest_size && src[i] != '\0'; i++)
+        dest[i] = src[i];
+
+    dest[i] = '\0';
 }
