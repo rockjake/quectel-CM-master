@@ -839,6 +839,46 @@ static int mbim_ms_version = 1;
 static uint8_t qmi_over_mbim_nas = 0;
 int qmi_over_mbim_qmidev_send(PQCQMIMSG pQMI);
 
+#define MBIM_MAX_MESSAGE_SIZE (64U * 1024U)
+#define MBIM_MESSAGE_HEADER_WIRE_SIZE 12U
+#define MBIM_FRAGMENT_HEADER_WIRE_SIZE 8U
+#define MBIM_FRAGMENT_CONTINUATION_WIRE_SIZE 20U
+#define MBIM_COMMAND_WIRE_SIZE 48U
+#define MBIM_COMMAND_DONE_WIRE_SIZE 48U
+#define MBIM_INDICATE_STATUS_WIRE_SIZE 44U
+#define MBIM_CONNECT_WIRE_SIZE 36U
+#define MBIM_RADIO_STATE_WIRE_SIZE 8U
+#define MBIM_SUBSCRIBER_STATUS_WIRE_SIZE 28U
+#define MBIM_REGISTRATION_STATE_WIRE_SIZE 48U
+#define MBIM_PACKET_SERVICE_WIRE_SIZE 28U
+#define MBIM_PACKET_SERVICE_V2_WIRE_SIZE 32U
+#define MBIM_SIGNAL_STATE_WIRE_SIZE 20U
+#define MBIM_DEVICE_SERVICES_WIRE_SIZE 8U
+#define MBIM_DEVICE_SERVICE_ELEMENT_WIRE_SIZE 28U
+#define MBIM_DEVICE_CAPS_WIRE_SIZE 64U
+#define MBIM_IP_CONFIGURATION_WIRE_SIZE 60U
+#define MBIM_SET_CONNECT_WIRE_SIZE 60U
+
+typedef struct {
+    MBIM_MESSAGE_HEADER *message;
+    UINT32 message_type;
+    UINT32 transaction_id;
+    UINT32 total_fragments;
+    UINT32 next_fragment;
+    UINT32 information_length;
+    UINT32 information_received;
+    size_t first_header_length;
+} MBIM_FRAGMENT_ASSEMBLY_T;
+
+static MBIM_FRAGMENT_ASSEMBLY_T mbim_fragment_assembly;
+static int mbim_command_pending;
+static int mbim_command_result;
+static UINT32 mbim_pending_transaction_id;
+static UINT32 mbim_pending_response_type;
+static int mbim_pending_has_cid;
+static UUID_T mbim_pending_service_id;
+static UINT32 mbim_pending_cid;
+
 static const UUID_T * str2uuid(const char *str) {
     static UUID_T uuid;
     UINT32 d[16];
@@ -1035,18 +1075,6 @@ static const char *DeviceServiceId2str(const UUID_T *pUUID) {
     return str;
 }
 
-static const char *mbim_get_segment(void *_pMsg, UINT32 offset, UINT32 len)
-{
-    int idx;
-    static char buff[256] = {'\0'};
-    UINT8 *pMsg = (UINT8*)_pMsg;
-
-    for (idx = 0; idx < (int)(len/2); idx++)
-        buff[idx] = pMsg[offset+idx*2];
-    buff[idx] = '\0';
-    return buff;
-}
-
 static void mbim_dump_header(MBIM_MESSAGE_HEADER *pMsg, const char *direction) {
     mbim_debug("%s Header:", direction);
     mbim_debug("%s MessageLength = %u", direction, le32toh(pMsg->MessageLength));
@@ -1118,15 +1146,10 @@ static void mbim_dump_packet_service(MBIM_PACKET_SERVICE_INFO_T *pInfo, const ch
 static void mbim_dump_subscriber_status(MBIM_SUBSCRIBER_READY_STATUS_T *pInfo, const char *direction)
 {
     mbim_debug("%s ReadyState = %s", direction, MBIMSubscriberReadyStateStr(le32toh(pInfo->ReadyState)));
-    mbim_debug("%s SIMICCID = %s", direction, mbim_get_segment(pInfo, le32toh(pInfo->SimIccIdOffset), le32toh(pInfo->SimIccIdSize)));
-    mbim_debug("%s SubscriberID = %s", direction, mbim_get_segment(pInfo, le32toh(pInfo->SubscriberIdOffset), le32toh(pInfo->SubscriberIdSize)));
-    /* maybe more than one number */
-    uint32_t idx;
-    for (idx = 0; idx < le32toh(pInfo->ElementCount); idx++) {
-        UINT32 offset = ((UINT32*)((UINT8*)pInfo+offsetof(MBIM_SUBSCRIBER_READY_STATUS_T, TelephoneNumbersRefList)))[0];
-        UINT32 length = ((UINT32*)((UINT8*)pInfo+offsetof(MBIM_SUBSCRIBER_READY_STATUS_T, TelephoneNumbersRefList)))[1];
-        mbim_debug("%s Number = %s", direction, mbim_get_segment(pInfo, le32toh(offset), le32toh(length)));
-    }
+    mbim_debug("%s SIMICCID = <redacted>", direction);
+    mbim_debug("%s SubscriberID = <redacted>", direction);
+    if (le32toh(pInfo->ElementCount))
+        mbim_debug("%s TelephoneNumbers = <redacted>", direction);
 }
 
 static void mbim_dump_regiester_status(MBIM_REGISTRATION_STATE_INFO_T *pInfo, const char *direction)
@@ -1199,6 +1222,36 @@ static void mbim_dump_ipconfig(MBIM_IP_CONFIGURATION_INFO_T *pInfo, const char *
     if (le32toh(pInfo->IPv6Mtu)) mbim_debug("%s ipv6 mtu = %u", direction, le32toh(pInfo->IPv6Mtu));
 }
 
+static int mbim_dump_payload_is_sensitive(const MBIM_MESSAGE_HEADER *pMsg)
+{
+    UINT32 message_type = le32toh(pMsg->MessageType);
+    const UUID_T *service_id = NULL;
+    UINT32 cid = 0;
+
+    if (message_type == MBIM_COMMAND_MSG) {
+        const MBIM_COMMAND_MSG_T *command = (const MBIM_COMMAND_MSG_T *)pMsg;
+        service_id = &command->DeviceServiceId;
+        cid = le32toh(command->CID);
+        if (!memcmp(service_id->uuid, str2uuid(UUID_BASIC_CONNECT), 16)
+                && cid == MBIM_CID_CONNECT
+                && le32toh(command->CommandType) == MBIM_CID_CMD_TYPE_SET)
+            return 1;
+    } else if (message_type == MBIM_COMMAND_DONE) {
+        const MBIM_COMMAND_DONE_T *done = (const MBIM_COMMAND_DONE_T *)pMsg;
+        service_id = &done->DeviceServiceId;
+        cid = le32toh(done->CID);
+    } else if (message_type == MBIM_INDICATE_STATUS_MSG) {
+        const MBIM_INDICATE_STATUS_MSG_T *indication =
+            (const MBIM_INDICATE_STATUS_MSG_T *)pMsg;
+        service_id = &indication->DeviceServiceId;
+        cid = le32toh(indication->CID);
+    }
+
+    return service_id
+        && !memcmp(service_id->uuid, str2uuid(UUID_BASIC_CONNECT), 16)
+        && cid == MBIM_CID_SUBSCRIBER_READY_STATUS;
+}
+
 static void mbim_dump(MBIM_MESSAGE_HEADER *pMsg, int mbim_verbose) {
     unsigned char *data = (unsigned char *)pMsg;
     const char *direction = (le32toh(pMsg->MessageType) & 0x80000000) ? "<" : ">";
@@ -1206,7 +1259,9 @@ static void mbim_dump(MBIM_MESSAGE_HEADER *pMsg, int mbim_verbose) {
     if (!mbim_verbose)
         return;
 
-    if (mbim_verbose) {
+    if (mbim_verbose && mbim_dump_payload_is_sensitive(pMsg)) {
+        mbim_debug("%s MBIM payload = <redacted>", direction);
+    } else if (mbim_verbose) {
         unsigned i;
         static char *_tmp = NULL;
 
@@ -1326,16 +1381,22 @@ static void mbim_dump(MBIM_MESSAGE_HEADER *pMsg, int mbim_verbose) {
                 }
                 break;
                 case MBIM_CID_SUBSCRIBER_READY_STATUS: {
+                    if (le32toh(pIndMsg->InformationBufferLength) < sizeof(UINT32))
+                        break;
                     MBIM_SUBSCRIBER_READY_STATUS_T *pInfo = (MBIM_SUBSCRIBER_READY_STATUS_T *)pIndMsg->InformationBuffer;
                     mbim_dump_subscriber_status(pInfo, direction);
                 }
                 break;
                 case MBIM_CID_REGISTER_STATE: {
+                    if (le32toh(pIndMsg->InformationBufferLength) < 2 * sizeof(UINT32))
+                        break;
                     MBIM_REGISTRATION_STATE_INFO_T *pInfo = (MBIM_REGISTRATION_STATE_INFO_T *)pIndMsg->InformationBuffer;
                     mbim_dump_regiester_status(pInfo, direction);
                 }
                 break;
                 case MBIM_CID_PACKET_SERVICE: {
+                    if (le32toh(pIndMsg->InformationBufferLength) < 2 * sizeof(UINT32))
+                        break;
                     MBIM_PACKET_SERVICE_INFO_T *pInfo = (MBIM_PACKET_SERVICE_INFO_T *)pIndMsg->InformationBuffer;
                     mbim_dump_packet_service(pInfo, direction);
                 }
@@ -1358,72 +1419,586 @@ static void mbim_dump(MBIM_MESSAGE_HEADER *pMsg, int mbim_verbose) {
     }
 }
 
+static int mbim_ip_config_valid(const MBIM_IP_CONFIGURATION_INFO_T *pInfo,
+                                UINT32 info_length);
+
+static int mbim_buffer_range_valid(UINT32 offset, UINT32 length,
+    UINT32 total_length, UINT32 minimum_offset)
+{
+    if (!length)
+        return !offset;
+
+    return !(offset & 3) && offset >= minimum_offset
+        && offset <= total_length && length <= total_length - offset;
+}
+
+static int mbim_range_valid(UINT32 offset, UINT32 length, UINT32 total_length)
+{
+    return mbim_buffer_range_valid(offset, length, total_length,
+        sizeof(MBIM_IP_CONFIGURATION_INFO_T));
+}
+
+static int mbim_subscriber_status_valid(
+    const MBIM_SUBSCRIBER_READY_STATUS_T *info, UINT32 info_length)
+{
+    const UINT32 fixed_length =
+        offsetof(MBIM_SUBSCRIBER_READY_STATUS_T, TelephoneNumbersRefList);
+    const UINT32 element_count = le32toh(info->ElementCount);
+    const UINT32 *reference_list;
+    UINT32 index;
+
+    if (info_length < fixed_length
+            || element_count > (info_length - fixed_length) / (2 * sizeof(UINT32)))
+        return 0;
+    if ((le32toh(info->SubscriberIdSize) & 1)
+            || !mbim_buffer_range_valid(le32toh(info->SubscriberIdOffset),
+                le32toh(info->SubscriberIdSize), info_length, fixed_length)
+            || (le32toh(info->SimIccIdSize) & 1)
+            || !mbim_buffer_range_valid(le32toh(info->SimIccIdOffset),
+                le32toh(info->SimIccIdSize), info_length, fixed_length))
+        return 0;
+
+    reference_list = (const UINT32 *)((const UINT8 *)info + fixed_length);
+    for (index = 0; index < element_count; index++) {
+        UINT32 offset = le32toh(reference_list[index * 2]);
+        UINT32 length = le32toh(reference_list[index * 2 + 1]);
+        if ((length & 1) || !mbim_buffer_range_valid(offset, length,
+                info_length, fixed_length))
+            return 0;
+    }
+    return 1;
+}
+
+static int mbim_registration_state_valid(
+    const MBIM_REGISTRATION_STATE_INFO_T *info, UINT32 info_length)
+{
+    const UINT32 fixed_length =
+        offsetof(MBIM_REGISTRATION_STATE_INFO_T, DataBuffer);
+
+    if (info_length < fixed_length)
+        return 0;
+    if ((le32toh(info->ProviderIdSize) & 1)
+            || !mbim_buffer_range_valid(le32toh(info->ProviderIdOffset),
+                le32toh(info->ProviderIdSize), info_length, fixed_length)
+            || (le32toh(info->ProviderNameSize) & 1)
+            || !mbim_buffer_range_valid(le32toh(info->ProviderNameOffset),
+                le32toh(info->ProviderNameSize), info_length, fixed_length)
+            || (le32toh(info->RoamingTextSize) & 1)
+            || !mbim_buffer_range_valid(le32toh(info->RoamingTextOffset),
+                le32toh(info->RoamingTextSize), info_length, fixed_length))
+        return 0;
+    return 1;
+}
+
+static int mbim_device_caps_valid(const MBIM_DEVICE_CAPS_INFO_T *info,
+    UINT32 info_length)
+{
+    const UINT32 fixed_length = offsetof(MBIM_DEVICE_CAPS_INFO_T, DataBuffer);
+
+    if (info_length < fixed_length)
+        return 0;
+    if (!mbim_buffer_range_valid(le32toh(info->CustomDataClassOffset),
+            le32toh(info->CustomDataClassSize), info_length, fixed_length)
+            || (le32toh(info->DeviceIdSize) & 1)
+            || !mbim_buffer_range_valid(le32toh(info->DeviceIdOffset),
+                le32toh(info->DeviceIdSize), info_length, fixed_length)
+            || (le32toh(info->FirmwareInfoSize) & 1)
+            || !mbim_buffer_range_valid(le32toh(info->FirmwareInfoOffset),
+                le32toh(info->FirmwareInfoSize), info_length, fixed_length)
+            || (le32toh(info->HardwareInfoSize) & 1)
+            || !mbim_buffer_range_valid(le32toh(info->HardwareInfoOffset),
+                le32toh(info->HardwareInfoSize), info_length, fixed_length))
+        return 0;
+    return 1;
+}
+
+static int mbim_device_services_valid(const MBIM_DEVICE_SERVICES_INFO_T *info,
+    UINT32 info_length)
+{
+    const UINT32 fixed_length = offsetof(MBIM_DEVICE_SERVICES_INFO_T,
+        DeviceServicesRefList);
+    const UINT32 count = le32toh(info->DeviceServicesCount);
+    UINT32 index;
+
+    if (info_length < fixed_length
+            || count > (info_length - fixed_length) / sizeof(OL_PAIR_LIST))
+        return 0;
+    for (index = 0; index < count; index++) {
+        UINT32 offset = le32toh(info->DeviceServicesRefList[index].offset);
+        UINT32 length = le32toh(info->DeviceServicesRefList[index].size);
+        const MBIM_DEVICE_SERVICE_ELEMENT_T *element;
+        UINT32 cid_count;
+
+        if (!mbim_buffer_range_valid(offset, length, info_length,
+                fixed_length + count * sizeof(OL_PAIR_LIST))
+                || length < offsetof(MBIM_DEVICE_SERVICE_ELEMENT_T, CidList))
+            return 0;
+        element = (const MBIM_DEVICE_SERVICE_ELEMENT_T *)
+            ((const UINT8 *)info + offset);
+        cid_count = le32toh(element->CidCount);
+        if (cid_count > (length
+                - offsetof(MBIM_DEVICE_SERVICE_ELEMENT_T, CidList))
+                / sizeof(UINT32))
+            return 0;
+    }
+    return 1;
+}
+
+static int mbim_connect_request_valid(const MBIM_COMMAND_MSG_T *command,
+    UINT32 info_length)
+{
+    const MBIM_SET_CONNECT_T *info;
+    const UINT32 fixed_length = offsetof(MBIM_SET_CONNECT_T, DataBuffer);
+
+    if (le32toh(command->CommandType) == MBIM_CID_CMD_TYPE_QUERY)
+        return info_length >= sizeof(UINT32);
+    if (le32toh(command->CommandType) != MBIM_CID_CMD_TYPE_SET
+            || info_length < fixed_length)
+        return 0;
+
+    info = (const MBIM_SET_CONNECT_T *)command->InformationBuffer;
+    return !(le32toh(info->AccessStringSize) & 1)
+        && mbim_buffer_range_valid(le32toh(info->AccessStringOffset),
+            le32toh(info->AccessStringSize), info_length, fixed_length)
+        && !(le32toh(info->UserNameSize) & 1)
+        && mbim_buffer_range_valid(le32toh(info->UserNameOffset),
+            le32toh(info->UserNameSize), info_length, fixed_length)
+        && !(le32toh(info->PasswordSize) & 1)
+        && mbim_buffer_range_valid(le32toh(info->PasswordOffset),
+            le32toh(info->PasswordSize), info_length, fixed_length);
+}
+
+static int mbim_cid_payload_valid(const MBIM_MESSAGE_HEADER *message,
+    size_t header_length, UINT32 info_length)
+{
+    UINT32 message_type = le32toh(message->MessageType);
+    const UUID_T *service_id;
+    const UINT8 *information;
+    UINT32 cid;
+
+    if (message_type == MBIM_COMMAND_MSG) {
+        const MBIM_COMMAND_MSG_T *command = (const MBIM_COMMAND_MSG_T *)message;
+        service_id = &command->DeviceServiceId;
+        cid = le32toh(command->CID);
+        information = command->InformationBuffer;
+        if (!memcmp(service_id->uuid, str2uuid(UUID_BASIC_CONNECT), 16)) {
+            if (cid == MBIM_CID_CONNECT)
+                return mbim_connect_request_valid(command, info_length);
+            if (cid == MBIM_CID_IP_CONFIGURATION)
+                return info_length >= sizeof(UINT32);
+        }
+        return 1;
+    }
+
+    if (message_type == MBIM_COMMAND_DONE) {
+        const MBIM_COMMAND_DONE_T *done = (const MBIM_COMMAND_DONE_T *)message;
+        service_id = &done->DeviceServiceId;
+        cid = le32toh(done->CID);
+        information = done->InformationBuffer;
+        if (le32toh(done->Status) != MBIM_STATUS_SUCCESS)
+            return info_length == 0;
+    } else {
+        const MBIM_INDICATE_STATUS_MSG_T *indication =
+            (const MBIM_INDICATE_STATUS_MSG_T *)message;
+        service_id = &indication->DeviceServiceId;
+        cid = le32toh(indication->CID);
+        information = indication->InformationBuffer;
+    }
+
+    (void)header_length;
+    if (!memcmp(service_id->uuid, str2uuid(UUID_BASIC_CONNECT_EXT), 16)) {
+        if (cid == MBIM_CID_MS_VERSION)
+            return info_length >= 4;
+        return 1;
+    }
+    if (memcmp(service_id->uuid, str2uuid(UUID_BASIC_CONNECT), 16))
+        return 1;
+
+    switch (cid) {
+    case MBIM_CID_CONNECT:
+        return info_length >= sizeof(MBIM_CONNECT_T);
+    case MBIM_CID_RADIO_STATE:
+        return info_length >= sizeof(MBIM_RADIO_STATE_INFO_T);
+    case MBIM_CID_SUBSCRIBER_READY_STATUS:
+        return info_length >= offsetof(MBIM_SUBSCRIBER_READY_STATUS_T,
+            TelephoneNumbersRefList)
+            && mbim_subscriber_status_valid(
+                (const MBIM_SUBSCRIBER_READY_STATUS_T *)information,
+                info_length);
+    case MBIM_CID_REGISTER_STATE:
+        return info_length >= offsetof(MBIM_REGISTRATION_STATE_INFO_T,
+            DataBuffer)
+            && mbim_registration_state_valid(
+                (const MBIM_REGISTRATION_STATE_INFO_T *)information,
+                info_length);
+    case MBIM_CID_PACKET_SERVICE:
+        return info_length >= sizeof(MBIM_PACKET_SERVICE_INFO_T);
+    case MBIM_CID_SIGNAL_STATE:
+        return info_length >= sizeof(MBIM_SIGNAL_STATE_INFO_T);
+    case MBIM_CID_DEVICE_SERVICES:
+        return info_length >= offsetof(MBIM_DEVICE_SERVICES_INFO_T,
+            DeviceServicesRefList)
+            && mbim_device_services_valid(
+                (const MBIM_DEVICE_SERVICES_INFO_T *)information,
+                info_length);
+    case MBIM_CID_DEVICE_CAPS:
+        return info_length >= offsetof(MBIM_DEVICE_CAPS_INFO_T, DataBuffer)
+            && mbim_device_caps_valid(
+                (const MBIM_DEVICE_CAPS_INFO_T *)information, info_length);
+    case MBIM_CID_IP_CONFIGURATION:
+        return info_length >= sizeof(MBIM_IP_CONFIGURATION_INFO_T)
+            && mbim_ip_config_valid(
+                (const MBIM_IP_CONFIGURATION_INFO_T *)information,
+                info_length);
+    default:
+        return 1;
+    }
+}
+
+static int mbim_message_layout(const MBIM_MESSAGE_HEADER *message, size_t size,
+    size_t *header_length, UINT32 *information_length,
+    UINT32 *total_fragments, UINT32 *current_fragment)
+{
+    UINT32 message_length;
+    UINT32 message_type;
+
+    if (!message || size < sizeof(*message) || size > MBIM_MAX_MESSAGE_SIZE)
+        return 0;
+    message_length = le32toh(message->MessageLength);
+    message_type = le32toh(message->MessageType);
+    if (message_length != size || message_length > MBIM_MAX_MESSAGE_SIZE)
+        return 0;
+
+    *information_length = 0;
+    *total_fragments = 1;
+    *current_fragment = 0;
+    switch (message_type) {
+    case MBIM_OPEN_MSG:
+        *header_length = sizeof(MBIM_OPEN_MSG_T);
+        break;
+    case MBIM_CLOSE_MSG:
+        *header_length = sizeof(MBIM_CLOSE_MSG_T);
+        break;
+    case MBIM_HOST_ERROR_MSG:
+        *header_length = sizeof(MBIM_HOST_ERROR_MSG_T);
+        break;
+    case MBIM_OPEN_DONE:
+        *header_length = sizeof(MBIM_OPEN_DONE_T);
+        break;
+    case MBIM_CLOSE_DONE:
+        *header_length = sizeof(MBIM_CLOSE_DONE_T);
+        break;
+    case MBIM_FUNCTION_ERROR_MSG:
+        *header_length = sizeof(MBIM_FUNCTION_ERROR_MSG_T);
+        break;
+    case MBIM_COMMAND_MSG:
+    case MBIM_COMMAND_DONE:
+    case MBIM_INDICATE_STATUS_MSG: {
+        const MBIM_FRAGMENT_HEADER *fragment;
+        size_t first_header_length;
+
+        if (size < sizeof(MBIM_MESSAGE_HEADER) + sizeof(*fragment))
+            return 0;
+        fragment = (const MBIM_FRAGMENT_HEADER *)(message + 1);
+        *total_fragments = le32toh(fragment->TotalFragments);
+        *current_fragment = le32toh(fragment->CurrentFragment);
+        if (!*total_fragments || *current_fragment >= *total_fragments)
+            return 0;
+        first_header_length = message_type == MBIM_COMMAND_MSG
+            ? sizeof(MBIM_COMMAND_MSG_T)
+            : message_type == MBIM_COMMAND_DONE
+                ? sizeof(MBIM_COMMAND_DONE_T)
+                : sizeof(MBIM_INDICATE_STATUS_MSG_T);
+        if (*current_fragment) {
+            *header_length = sizeof(MBIM_MESSAGE_HEADER)
+                + sizeof(MBIM_FRAGMENT_HEADER);
+            return message_length >= *header_length;
+        }
+        *header_length = first_header_length;
+        if (message_length < *header_length)
+            return 0;
+        if (message_type == MBIM_COMMAND_MSG)
+            *information_length = le32toh(
+                ((const MBIM_COMMAND_MSG_T *)message)->InformationBufferLength);
+        else if (message_type == MBIM_COMMAND_DONE)
+            *information_length = le32toh(
+                ((const MBIM_COMMAND_DONE_T *)message)->InformationBufferLength);
+        else
+            *information_length = le32toh(
+                ((const MBIM_INDICATE_STATUS_MSG_T *)message)->InformationBufferLength);
+        if (*information_length > MBIM_MAX_MESSAGE_SIZE - *header_length
+                || message_length - *header_length > *information_length)
+            return 0;
+        if (*total_fragments == 1
+                && message_length - *header_length != *information_length)
+            return 0;
+        return 1;
+    }
+    default:
+        return 0;
+    }
+
+    return message_length == *header_length;
+}
+
+static int mbim_message_valid(const MBIM_MESSAGE_HEADER *message, size_t size)
+{
+    size_t header_length;
+    UINT32 information_length;
+    UINT32 total_fragments;
+    UINT32 current_fragment;
+
+    if (!mbim_message_layout(message, size, &header_length,
+            &information_length, &total_fragments, &current_fragment)
+            || total_fragments != 1 || current_fragment != 0)
+        return 0;
+    if (le32toh(message->MessageType) == MBIM_COMMAND_MSG
+            || le32toh(message->MessageType) == MBIM_COMMAND_DONE
+            || le32toh(message->MessageType) == MBIM_INDICATE_STATUS_MSG)
+        return mbim_cid_payload_valid(message, header_length,
+            information_length);
+    return 1;
+}
+
+static void mbim_fragment_reset(void)
+{
+    mbim_free(mbim_fragment_assembly.message);
+    memset(&mbim_fragment_assembly, 0, sizeof(mbim_fragment_assembly));
+}
+
+static int mbim_response_type_matches(UINT32 message_type)
+{
+    return message_type == mbim_pending_response_type
+        || message_type == MBIM_FUNCTION_ERROR_MSG;
+}
+
+static int mbim_pending_header_matches(const MBIM_MESSAGE_HEADER *message,
+    size_t size)
+{
+    if (!mbim_command_pending || !message || size < sizeof(*message))
+        return 0;
+    return le32toh(message->TransactionId) == mbim_pending_transaction_id
+        && mbim_response_type_matches(le32toh(message->MessageType));
+}
+
+static int mbim_pending_message_matches(const MBIM_MESSAGE_HEADER *message)
+{
+    UINT32 message_type;
+
+    if (!mbim_pending_header_matches(message,
+            le32toh(message->MessageLength)))
+        return 0;
+    message_type = le32toh(message->MessageType);
+    if (message_type == MBIM_COMMAND_DONE && mbim_pending_has_cid) {
+        const MBIM_COMMAND_DONE_T *done = (const MBIM_COMMAND_DONE_T *)message;
+        return le32toh(done->CID) == mbim_pending_cid
+            && !memcmp(done->DeviceServiceId.uuid,
+                mbim_pending_service_id.uuid, sizeof(done->DeviceServiceId.uuid));
+    }
+    return 1;
+}
+
+static void mbim_complete_pending(int result)
+{
+    if (!mbim_command_pending)
+        return;
+    mbim_command_result = result;
+    mbim_command_pending = 0;
+    pthread_cond_signal(&mbim_command_cond);
+}
+
+static int mbim_fragment_consume(const MBIM_MESSAGE_HEADER *fragment,
+    size_t size, MBIM_MESSAGE_HEADER **complete_message)
+{
+    size_t header_length;
+    UINT32 information_length;
+    UINT32 total_fragments;
+    UINT32 current_fragment;
+    UINT32 message_type;
+    UINT32 transaction_id;
+    size_t payload_length;
+
+    *complete_message = NULL;
+    if (!mbim_message_layout(fragment, size, &header_length,
+            &information_length, &total_fragments, &current_fragment))
+        return -EBADMSG;
+    if (total_fragments == 1) {
+        if (!mbim_message_valid(fragment, size))
+            return -EBADMSG;
+        return 1;
+    }
+
+    message_type = le32toh(fragment->MessageType);
+    transaction_id = le32toh(fragment->TransactionId);
+    payload_length = size - header_length;
+    if (current_fragment == 0) {
+        MBIM_MESSAGE_HEADER *assembled;
+
+        if (mbim_fragment_assembly.message) {
+            if (message_type != mbim_fragment_assembly.message_type
+                    || transaction_id
+                        != mbim_fragment_assembly.transaction_id)
+                return -EBADMSG;
+            mbim_fragment_reset();
+            return -EBADMSG;
+        }
+        assembled = mbim_alloc(header_length + information_length);
+        if (!assembled)
+            return -ENOMEM;
+        memcpy(assembled, fragment, size);
+        mbim_fragment_assembly.message = assembled;
+        mbim_fragment_assembly.message_type = message_type;
+        mbim_fragment_assembly.transaction_id = transaction_id;
+        mbim_fragment_assembly.total_fragments = total_fragments;
+        mbim_fragment_assembly.next_fragment = 1;
+        mbim_fragment_assembly.information_length = information_length;
+        mbim_fragment_assembly.information_received = payload_length;
+        mbim_fragment_assembly.first_header_length = header_length;
+        return 0;
+    }
+
+    if (!mbim_fragment_assembly.message
+            || message_type != mbim_fragment_assembly.message_type
+            || transaction_id != mbim_fragment_assembly.transaction_id
+            || total_fragments != mbim_fragment_assembly.total_fragments
+            || current_fragment != mbim_fragment_assembly.next_fragment
+            || payload_length > mbim_fragment_assembly.information_length
+                - mbim_fragment_assembly.information_received) {
+        mbim_fragment_reset();
+        return -EBADMSG;
+    }
+
+    memcpy((UINT8 *)mbim_fragment_assembly.message
+            + mbim_fragment_assembly.first_header_length
+            + mbim_fragment_assembly.information_received,
+        (const UINT8 *)fragment + header_length, payload_length);
+    mbim_fragment_assembly.information_received += payload_length;
+    mbim_fragment_assembly.next_fragment++;
+    if (mbim_fragment_assembly.next_fragment
+            != mbim_fragment_assembly.total_fragments)
+        return 0;
+    if (mbim_fragment_assembly.information_received
+            != mbim_fragment_assembly.information_length) {
+        mbim_fragment_reset();
+        return -EBADMSG;
+    }
+
+    mbim_fragment_assembly.message->MessageLength = htole32(
+        mbim_fragment_assembly.first_header_length
+        + mbim_fragment_assembly.information_length);
+    ((MBIM_FRAGMENT_HEADER *)(mbim_fragment_assembly.message + 1))->TotalFragments
+        = htole32(1);
+    ((MBIM_FRAGMENT_HEADER *)(mbim_fragment_assembly.message + 1))->CurrentFragment
+        = htole32(0);
+    *complete_message = mbim_fragment_assembly.message;
+    mbim_fragment_assembly.message = NULL;
+    memset(&mbim_fragment_assembly, 0, sizeof(mbim_fragment_assembly));
+    if (!mbim_message_valid(*complete_message,
+            le32toh((*complete_message)->MessageLength))) {
+        mbim_free(*complete_message);
+        return -EBADMSG;
+    }
+    return 1;
+}
+
+static void mbim_handle_indication(MBIM_INDICATE_STATUS_MSG_T *indication)
+{
+    if (memcmp(indication->DeviceServiceId.uuid,
+            str2uuid(UUID_BASIC_CONNECT), 16))
+        return;
+
+    switch (le32toh(indication->CID)) {
+    case MBIM_CID_SUBSCRIBER_READY_STATUS: {
+        MBIM_SUBSCRIBER_READY_STATUS_T *info =
+            (MBIM_SUBSCRIBER_READY_STATUS_T *)indication->InformationBuffer;
+        if (oldReadyState != le32toh(info->ReadyState))
+            qmidevice_send_event_to_main(
+                RIL_UNSOL_RESPONSE_VOICE_NETWORK_STATE_CHANGED);
+        break;
+    }
+    case MBIM_CID_REGISTER_STATE: {
+        MBIM_REGISTRATION_STATE_INFO_T *info =
+            (MBIM_REGISTRATION_STATE_INFO_T *)indication->InformationBuffer;
+        if (oldRegisterState != le32toh(info->RegisterState))
+            qmidevice_send_event_to_main(
+                RIL_UNSOL_RESPONSE_VOICE_NETWORK_STATE_CHANGED);
+        break;
+    }
+    case MBIM_CID_PACKET_SERVICE: {
+        MBIM_PACKET_SERVICE_INFO_T *info =
+            (MBIM_PACKET_SERVICE_INFO_T *)indication->InformationBuffer;
+        MBIM_PACKET_SERVICE_STATE_E state = le32toh(info->PacketServiceState);
+        if (oldPacketServiceState != state)
+            qmidevice_send_event_to_main(
+                RIL_UNSOL_RESPONSE_VOICE_NETWORK_STATE_CHANGED);
+        break;
+    }
+    case MBIM_CID_CONNECT: {
+        MBIM_CONNECT_T *info =
+            (MBIM_CONNECT_T *)indication->InformationBuffer;
+        if (le32toh(info->SessionId) == (uint32_t)mbim_sessionID) {
+            MBIM_ACTIVATION_STATE_E state = le32toh(info->ActivationState);
+            if (oldActivationState != state)
+                qmidevice_send_event_to_main(RIL_UNSOL_DATA_CALL_LIST_CHANGED);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 static void mbim_recv_command(MBIM_MESSAGE_HEADER *pResponse, unsigned size)
 {
-    (void)size;
+    MBIM_MESSAGE_HEADER *assembled = NULL;
+    MBIM_MESSAGE_HEADER *message = pResponse;
+    int fragment_result;
+
     pthread_mutex_lock(&mbim_command_mutex);
-
-    if (pResponse)
-        mbim_dump(pResponse, mbim_verbose);
-
-    if (pResponse == NULL) {
-        pthread_cond_signal(&mbim_command_cond);
+    if (!pResponse) {
+        mbim_fragment_reset();
+        mbim_complete_pending(-ENODEV);
+        pthread_mutex_unlock(&mbim_command_mutex);
+        return;
     }
-    else if (mbim_pRequest && le32toh(mbim_pRequest->TransactionId) == le32toh(pResponse->TransactionId)) {
-        mbim_pResponse = mbim_alloc(le32toh(pResponse->MessageLength));
-        if (mbim_pResponse)
-            memcpy(mbim_pResponse, pResponse, le32toh(pResponse->MessageLength));
-        pthread_cond_signal(&mbim_command_cond);
+
+    fragment_result = mbim_fragment_consume(pResponse, size, &assembled);
+    if (fragment_result < 0) {
+        mbim_debug("%s rejected malformed MBIM frame", __func__);
+        if (mbim_pending_header_matches(pResponse, size))
+            mbim_complete_pending(fragment_result);
+        pthread_mutex_unlock(&mbim_command_mutex);
+        return;
     }
-    else if (le32toh(pResponse->MessageType) ==  MBIM_INDICATE_STATUS_MSG) {
-        MBIM_INDICATE_STATUS_MSG_T *pIndMsg = (MBIM_INDICATE_STATUS_MSG_T *)pResponse;
+    if (fragment_result == 0) {
+        pthread_mutex_unlock(&mbim_command_mutex);
+        return;
+    }
+    if (assembled)
+        message = assembled;
 
-        if (!memcmp(pIndMsg->DeviceServiceId.uuid, str2uuid(UUID_BASIC_CONNECT), 16))
-        {
-            switch (le32toh(pIndMsg->CID)) {
-                case MBIM_CID_SUBSCRIBER_READY_STATUS: {
-                    MBIM_SUBSCRIBER_READY_STATUS_T *pInfo = (MBIM_SUBSCRIBER_READY_STATUS_T *)pIndMsg->InformationBuffer;
-                    if (oldReadyState != le32toh(pInfo->ReadyState))
-                        qmidevice_send_event_to_main(RIL_UNSOL_RESPONSE_VOICE_NETWORK_STATE_CHANGED);
-                }
-                break;
-                case MBIM_CID_REGISTER_STATE: {
-                    MBIM_REGISTRATION_STATE_INFO_T *pInfo = (MBIM_REGISTRATION_STATE_INFO_T *)pIndMsg->InformationBuffer;
-                    if (oldRegisterState != le32toh(pInfo->RegisterState))
-                        qmidevice_send_event_to_main(RIL_UNSOL_RESPONSE_VOICE_NETWORK_STATE_CHANGED);
-                }
-                break;
-                case MBIM_CID_PACKET_SERVICE: {
-                    MBIM_PACKET_SERVICE_INFO_T *pInfo = (MBIM_PACKET_SERVICE_INFO_T *)pIndMsg->InformationBuffer;
-                    MBIM_PACKET_SERVICE_STATE_E state = le32toh(pInfo->PacketServiceState);
-
-                    if (oldPacketServiceState != state
-                            && (1 || MBIMPacketServiceStateAttached == state || MBIMPacketServiceStateDetached == state))
-                        qmidevice_send_event_to_main(RIL_UNSOL_RESPONSE_VOICE_NETWORK_STATE_CHANGED);
-                }
-                break;
-                case MBIM_CID_CONNECT: {
-                    MBIM_CONNECT_T *pInfo = (MBIM_CONNECT_T *)pIndMsg->InformationBuffer;
-                    if (pInfo->SessionId == (uint32_t)mbim_sessionID) {
-                        MBIM_ACTIVATION_STATE_E state = le32toh(pInfo->ActivationState);
-
-                        if (oldActivationState != state
-                            && (1 || MBIMActivationStateActivated == state || MBIMActivationStateDeactivated == state))
-                            qmidevice_send_event_to_main(RIL_UNSOL_DATA_CALL_LIST_CHANGED);
-                    }
-                }
-                break;
-                default:
-                break;
-            }
+    mbim_dump(message, mbim_verbose);
+    if (mbim_pending_message_matches(message)) {
+        size_t message_length = le32toh(message->MessageLength);
+        mbim_pResponse = mbim_alloc(message_length);
+        if (mbim_pResponse) {
+            memcpy(mbim_pResponse, message, message_length);
+            mbim_complete_pending(0);
+        } else {
+            mbim_complete_pending(-ENOMEM);
         }
+    } else if (le32toh(message->MessageType) == MBIM_INDICATE_STATUS_MSG) {
+        mbim_handle_indication((MBIM_INDICATE_STATUS_MSG_T *)message);
     }
 
+    mbim_free(assembled);
     pthread_mutex_unlock(&mbim_command_mutex);
 }
 
 static int mbim_send_command(MBIM_MESSAGE_HEADER *pRequest, MBIM_COMMAND_DONE_T **ppCmdDone, unsigned msecs) {
-    int ret;
+    int ret = 0;
+    struct timespec started;
+    UINT32 request_type;
 
     if (ppCmdDone)
          *ppCmdDone = NULL;
@@ -1437,6 +2012,9 @@ static int mbim_send_command(MBIM_MESSAGE_HEADER *pRequest, MBIM_COMMAND_DONE_T 
     if (!pRequest)
         return -ENOMEM;
 
+    if (!mbim_message_valid(pRequest, le32toh(pRequest->MessageLength)))
+        return -EINVAL;
+
     pthread_mutex_lock(&mbim_command_mutex);
 
     if (pRequest) {
@@ -1449,21 +2027,71 @@ static int mbim_send_command(MBIM_MESSAGE_HEADER *pRequest, MBIM_COMMAND_DONE_T 
 
     mbim_pRequest = pRequest;
     mbim_pResponse = NULL;
+    mbim_command_pending = 1;
+    mbim_command_result = 0;
+    mbim_pending_transaction_id = le32toh(pRequest->TransactionId);
+    mbim_pending_has_cid = 0;
+    request_type = le32toh(pRequest->MessageType);
+    if (request_type == MBIM_OPEN_MSG) {
+        mbim_pending_response_type = MBIM_OPEN_DONE;
+    } else if (request_type == MBIM_CLOSE_MSG) {
+        mbim_pending_response_type = MBIM_CLOSE_DONE;
+    } else if (request_type == MBIM_COMMAND_MSG) {
+        MBIM_COMMAND_MSG_T *command = (MBIM_COMMAND_MSG_T *)pRequest;
+        mbim_pending_response_type = MBIM_COMMAND_DONE;
+        mbim_pending_has_cid = 1;
+        memcpy(mbim_pending_service_id.uuid, command->DeviceServiceId.uuid,
+            sizeof(mbim_pending_service_id.uuid));
+        mbim_pending_cid = le32toh(command->CID);
+    } else {
+        mbim_command_pending = 0;
+        mbim_pRequest = NULL;
+        pthread_mutex_unlock(&mbim_command_mutex);
+        return -EINVAL;
+    }
 
     ret = write(mbim_fd, pRequest, le32toh(pRequest->MessageLength));
 
     if (ret > 0 && (uint32_t)ret == le32toh(pRequest->MessageLength)) {
-        ret = pthread_cond_timeout_np(&mbim_command_cond, &mbim_command_mutex, msecs);
-        if (!ret) {
-            if (mbim_pResponse && ppCmdDone) {
-                *ppCmdDone = (MBIM_COMMAND_DONE_T *)mbim_pResponse;
+        clock_gettime(CLOCK_MONOTONIC, &started);
+        while (mbim_command_pending) {
+            struct timespec now;
+            uint64_t elapsed;
+            unsigned remaining;
+
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            elapsed = (uint64_t)(now.tv_sec - started.tv_sec) * 1000;
+            if (now.tv_nsec >= started.tv_nsec)
+                elapsed += (uint64_t)(now.tv_nsec - started.tv_nsec) / 1000000;
+            else
+                elapsed -= (uint64_t)(started.tv_nsec - now.tv_nsec) / 1000000;
+            if (elapsed >= msecs) {
+                ret = ETIMEDOUT;
+                break;
             }
+            remaining = msecs - (unsigned)elapsed;
+            ret = pthread_cond_timeout_np(&mbim_command_cond,
+                &mbim_command_mutex, remaining);
+            if (ret == ETIMEDOUT)
+                break;
+            if (ret)
+                break;
+        }
+        if (!mbim_command_pending)
+            ret = mbim_command_result;
+        if (!ret && mbim_pResponse && ppCmdDone) {
+            *ppCmdDone = (MBIM_COMMAND_DONE_T *)mbim_pResponse;
+            mbim_pResponse = NULL;
         }
     } else {
-        mbim_debug("%s pthread_cond_timeout_np=%d", __func__, ret);
+        if (ret >= 0)
+            ret = -EIO;
+        mbim_debug("%s write=%d", __func__, ret);
     }
 
-    mbim_pRequest = mbim_pResponse = NULL;
+    mbim_command_pending = 0;
+    mbim_pRequest = NULL;
+    mbim_free(mbim_pResponse);
 
     pthread_mutex_unlock(&mbim_command_mutex);
 
@@ -1472,11 +2100,27 @@ static int mbim_send_command(MBIM_MESSAGE_HEADER *pRequest, MBIM_COMMAND_DONE_T 
 
 static ssize_t mbim_proxy_read (int fd, MBIM_MESSAGE_HEADER *pResponse, size_t size) {
     ssize_t nreads;
+    UINT32 message_length;
+
+    if (!pResponse || size < sizeof(MBIM_MESSAGE_HEADER))
+        return -EMSGSIZE;
 
     nreads = read(fd, pResponse, sizeof(MBIM_MESSAGE_HEADER));
-    if (nreads == sizeof(MBIM_MESSAGE_HEADER) && le32toh(pResponse->MessageLength) <= size) {
-        nreads += read(fd, pResponse+1, le32toh(pResponse->MessageLength) - sizeof(MBIM_MESSAGE_HEADER));
-    }
+    if (nreads < 0)
+        return nreads;
+    if (nreads != sizeof(MBIM_MESSAGE_HEADER))
+        return -EMSGSIZE;
+
+    message_length = le32toh(pResponse->MessageLength);
+    if (message_length < sizeof(MBIM_MESSAGE_HEADER) || message_length > size)
+        return -EMSGSIZE;
+
+    if (message_length == sizeof(MBIM_MESSAGE_HEADER))
+        return nreads;
+
+    nreads += read(fd, pResponse + 1, message_length - sizeof(MBIM_MESSAGE_HEADER));
+    if ((size_t)nreads != message_length)
+        return -EMSGSIZE;
 
     return nreads;
 }
@@ -1578,7 +2222,8 @@ static void * mbim_read_thread(void *param) {
             else if (fd == qmi_over_mbim_sk[1]) {
                     ssize_t nreads = read(fd, cm_recv_buf, sizeof(cm_recv_buf));
                     if (nreads > 0)
-                        QmiThreadRecvQMI((PQCQMIMSG)cm_recv_buf);
+                        QmiThreadRecvQMIWithLength((PQCQMIMSG)cm_recv_buf,
+                            (size_t)nreads);
             }
         }
     }
@@ -2016,10 +2661,74 @@ static int mbim_set_connect(int onoff, int sessionID) {
     return err;
 }
 
+static int mbim_ip_config_valid(const MBIM_IP_CONFIGURATION_INFO_T *pInfo,
+                                UINT32 info_length)
+{
+    UINT32 available;
+    UINT32 count;
+    UINT32 offset;
+    UINT32 prefix_length;
+
+    if (!pInfo || info_length < sizeof(MBIM_IP_CONFIGURATION_INFO_T))
+        return 0;
+
+    available = le32toh(pInfo->IPv4ConfigurationAvailable);
+    if (available & 0x1) {
+        count = le32toh(pInfo->IPv4AddressCount);
+        offset = le32toh(pInfo->IPv4AddressOffset);
+        if (!count || count > UINT32_MAX / sizeof(MBIM_IPV4_ELEMENT_T)
+                || !mbim_range_valid(offset, count * sizeof(MBIM_IPV4_ELEMENT_T), info_length))
+            return 0;
+        prefix_length = le32toh(((const MBIM_IPV4_ELEMENT_T *)
+            ((const UINT8 *)pInfo + offset))->OnLinkPrefixLength);
+        if (prefix_length > 32)
+            return 0;
+    }
+    if (available & 0x2) {
+        offset = le32toh(pInfo->IPv4GatewayOffset);
+        if (!mbim_range_valid(offset, sizeof(UINT32), info_length))
+            return 0;
+    }
+    if (available & 0x4) {
+        count = le32toh(pInfo->IPv4DnsServerCount);
+        offset = le32toh(pInfo->IPv4DnsServerOffset);
+        if ((count != 1 && count != 2)
+                || !mbim_range_valid(offset, count * sizeof(UINT32), info_length))
+            return 0;
+    }
+
+    available = le32toh(pInfo->IPv6ConfigurationAvailable);
+    if (available & 0x1) {
+        count = le32toh(pInfo->IPv6AddressCount);
+        offset = le32toh(pInfo->IPv6AddressOffset);
+        if (!count || count > UINT32_MAX / sizeof(MBIM_IPV6_ELEMENT_T)
+                || !mbim_range_valid(offset, count * sizeof(MBIM_IPV6_ELEMENT_T), info_length))
+            return 0;
+        prefix_length = le32toh(((const MBIM_IPV6_ELEMENT_T *)
+            ((const UINT8 *)pInfo + offset))->OnLinkPrefixLength);
+        if (prefix_length > 128)
+            return 0;
+    }
+    if (available & 0x2) {
+        offset = le32toh(pInfo->IPv6GatewayOffset);
+        if (!mbim_range_valid(offset, 16, info_length))
+            return 0;
+    }
+    if (available & 0x4) {
+        count = le32toh(pInfo->IPv6DnsServerCount);
+        offset = le32toh(pInfo->IPv6DnsServerOffset);
+        if ((count != 1 && count != 2)
+                || !mbim_range_valid(offset, count * 16, info_length))
+            return 0;
+    }
+
+    return 1;
+}
+
 static int mbim_ip_config(PROFILE_T *profile, int sessionID) {
     MBIM_MESSAGE_HEADER *pRequest = NULL;
     MBIM_COMMAND_DONE_T *pCmdDone = NULL;
-    MBIM_IP_CONFIGURATION_INFO_T ip_info;
+    MBIM_IP_CONFIGURATION_INFO_T ip_info = {0};
     int err;
 
     if (profile->ipv4.Address == 0 || mbim_verbose)
@@ -2032,7 +2741,18 @@ static int mbim_ip_config(PROFILE_T *profile, int sessionID) {
     if (le32toh(pCmdDone->InformationBufferLength)) {
         UINT8 prefix, *ipv4=NULL, *ipv6=NULL, *gw=NULL, *dns1=NULL, *dns2=NULL;
         UINT32 mtu = 1500;
+        UINT32 info_length = le32toh(pCmdDone->InformationBufferLength);
+        UINT32 message_length = le32toh(pCmdDone->MessageHeader.MessageLength);
         MBIM_IP_CONFIGURATION_INFO_T *pInfo = (MBIM_IP_CONFIGURATION_INFO_T *)pCmdDone->InformationBuffer;
+
+        if (message_length < sizeof(MBIM_COMMAND_DONE_T)
+                || info_length != message_length - sizeof(MBIM_COMMAND_DONE_T)
+                || !mbim_ip_config_valid(pInfo, info_length)) {
+            mbim_debug("%s rejected malformed IP configuration", __func__);
+            mbim_free(pRequest);
+            mbim_free(pCmdDone);
+            return EBADMSG;
+        }
 
         /* IPv4 network configration */
         if (le32toh(pInfo->IPv4ConfigurationAvailable)&0x1) {
@@ -2059,12 +2779,12 @@ static int mbim_ip_config(PROFILE_T *profile, int sessionID) {
 
 			if(gw != NULL)
             	profile->ipv4.Gateway = mbim2qmi_ipv4addr(*(uint32_t *)gw);
-            profile->ipv4.SubnetMask = mbim2qmi_ipv4addr(0xFFFFFFFF>>(32-prefix)<<(32-prefix));
+            profile->ipv4.SubnetMask = mbim2qmi_ipv4addr(prefix ? 0xFFFFFFFFu << (32-prefix) : 0);
 			if(dns1 != NULL)
             	profile->ipv4.DnsPrimary = mbim2qmi_ipv4addr(*(uint32_t *)dns1);
 			if(dns2 != NULL)
             	profile->ipv4.DnsSecondary = mbim2qmi_ipv4addr(*(uint32_t *)dns2);
-            profile->ipv4.Mtu = mbim2qmi_ipv4addr(mtu);
+            profile->ipv4.Mtu = mtu;
         }
 
         /* IPv6 network configration */
@@ -2096,7 +2816,7 @@ static int mbim_ip_config(PROFILE_T *profile, int sessionID) {
             	mbim2qmi_ipv6addr(dns2, profile->ipv6.DnsSecondary);
             profile->ipv6.PrefixLengthIPAddr = prefix;
             profile->ipv6.PrefixLengthGateway = prefix;
-            profile->ipv6.Mtu = mbim2qmi_ipv4addr(mtu);
+            profile->ipv6.Mtu = mtu;
         }
     }
     return err;

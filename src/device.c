@@ -24,6 +24,8 @@
 #include <net/if.h>
 #include <time.h>
 #include <pthread.h>
+#include <poll.h>
+#include <stdatomic.h>
 
 #include "QMIThread.h"
 #include "ethtool-copy.h"
@@ -41,6 +43,88 @@
 #define CM_INVALID_VAL (~((int)0))
 
 static int RDNIS_MODEL = 0;
+static pthread_t s_usbmon_thread;
+static atomic_int s_usbmon_stop;
+static int s_usbmon_thread_started;
+static int s_usbmon_fd_valid;
+static PROFILE_T *s_usbmon_profile;
+
+struct ql_usbmon_ops {
+    int (*access_fn)(const char *, int);
+    int (*open_fn)(const char *, int);
+    FILE *(*fopen_fn)(const char *, const char *);
+    size_t (*fread_fn)(void *, size_t, size_t, FILE *);
+    size_t (*fwrite_fn)(const void *, size_t, size_t, FILE *);
+    int (*ferror_fn)(FILE *);
+    int (*fclose_fn)(FILE *);
+    int (*close_fn)(int);
+    int (*poll_fn)(struct pollfd *, nfds_t, int);
+    ssize_t (*read_fn)(int, void *, size_t);
+    int (*thread_create_fn)(pthread_t *, const pthread_attr_t *,
+        void *(*)(void *), void *);
+    int (*thread_join_fn)(pthread_t, void **);
+};
+
+static const struct ql_usbmon_ops *s_usbmon_ops;
+
+int ql_readlink_string(const char *path, char *target, size_t target_size,
+    ssize_t (*readlink_fn)(const char *, char *, size_t))
+{
+    char buffer[PATH_MAX];
+    ssize_t length;
+
+    if (!path || !target || target_size == 0 || !readlink_fn)
+        return -EINVAL;
+    length = readlink_fn(path, buffer, sizeof(buffer));
+    if (length < 0)
+        return -errno;
+    if (length == 0)
+        return -EINVAL;
+    if ((size_t)length >= sizeof(buffer))
+        return -ENAMETOOLONG;
+    buffer[length] = '\0';
+    if ((size_t)length >= target_size)
+        return -ENAMETOOLONG;
+    memcpy(target, buffer, (size_t)length + 1);
+    return 0;
+}
+
+int ql_readlink_basename(const char *path, char *name, size_t name_size,
+    ssize_t (*readlink_fn)(const char *, char *, size_t))
+{
+    char target[PATH_MAX];
+    const char *basename;
+    size_t length;
+    int result;
+
+    if (!name || name_size == 0)
+        return -EINVAL;
+    result = ql_readlink_string(path, target, sizeof(target), readlink_fn);
+    if (result < 0)
+        return result;
+    basename = strrchr(target, '/');
+    basename = basename ? basename + 1 : target;
+    if (*basename == '\0')
+        return -EINVAL;
+    length = strlen(basename);
+    if (length >= name_size)
+        return -ENAMETOOLONG;
+    memcpy(name, basename, length + 1);
+    return 0;
+}
+
+int ql_copy_interface_name(struct ifreq *request, const char *name)
+{
+    size_t length;
+
+    if (!request || !name)
+        return -EINVAL;
+    length = strnlen(name, IFNAMSIZ);
+    if (length == IFNAMSIZ)
+        return -ENAMETOOLONG;
+    memcpy(request->ifr_name, name, length + 1);
+    return 0;
+}
 
 /* get first line from file 'fname'
  * And convert the content into a hex number, then return this number */
@@ -56,12 +140,16 @@ static int file_get_value(const char *fname, int base)
     if (fgets(buff, sizeof(buff), fp) == NULL)
         goto error;
     fclose(fp);
+    fp = NULL;
 
-    num = (int)strtol(buff, &endptr, base);
+    errno = 0;
+    num = strtol(buff, &endptr, base);
     if (errno == ERANGE && (num == LONG_MAX || num == LONG_MIN))
         goto error;
     /* if there is no digit in buff */
     if (endptr == buff)
+        goto error;
+    if (num > INT_MAX || num < INT_MIN)
         goto error;
 
     if (debug_qmi)
@@ -155,15 +243,13 @@ static void query_usb_device_info(char *path, struct usb_device_info *p) {
 }
 
 static void query_usb_interface_info(char *path, struct usb_interface_info *p) {
-    char driver[128];
     size_t offset = strlen(path);
-    int n;
 
     memset(p, 0, sizeof(*p));
 
     path[offset] = '\0';
     strcat(path, "/bNumEndpoints");
-    p->bInterfaceClass = file_get_value(path, 16);
+    p->bNumEndpoints = file_get_value(path, 16);
 
     path[offset] = '\0';
     strcat(path, "/bInterfaceClass");
@@ -179,18 +265,7 @@ static void query_usb_interface_info(char *path, struct usb_interface_info *p) {
 
     path[offset] = '\0';
     strcat(path, "/driver");
-    n = readlink(path, driver, sizeof(driver));
-    if (n > 0) {
-        driver[n] = 0;
-        if (debug_qmi) dbg_time("driver -> %s", driver);
-        n = strlen(driver);
-        while (n > 0) {
-            if (driver[n] == '/')
-                break;
-            n--;
-        }
-        strncpy(p->driver, &driver[n+1], sizeof(p->driver) - 1);
-    }
+    ql_readlink_basename(path, p->driver, sizeof(p->driver), readlink);
 
     path[offset] = '\0';
 }
@@ -264,6 +339,10 @@ BOOL qmidevice_detect(char *qmichannel, char *usbnet_adapter, unsigned bufsize, 
         char path[255*2];
     } *pl;
     pl = (typeof(pl)) malloc(sizeof(*pl));
+    if (!pl) {
+        dbg_time("malloc device path failed: %s", strerror(errno));
+        return FALSE;
+    }
     memset(pl, 0x00, sizeof(*pl));
 
     pDir = opendir(rootdir);
@@ -617,8 +696,12 @@ int ql_get_netcard_driver_info(const char *devname)
     struct ethtool_drvinfo drvinfo;
     struct ifreq ifr;	/* ifreq suitable for ethtool ioctl */
 
+    memset(&drvinfo, 0, sizeof(drvinfo));
     memset(&ifr, 0, sizeof(ifr));
-    strcpy(ifr.ifr_name, devname);
+    if (ql_copy_interface_name(&ifr, devname) < 0) {
+        dbg_time("invalid netcard interface name");
+        return -1;
+    }
 
     fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
@@ -649,7 +732,10 @@ int ql_get_netcard_carrier_state(const char *devname)
     struct ifreq ifr;	/* ifreq suitable for ethtool ioctl */
 
     memset(&ifr, 0, sizeof(ifr));
-    strcpy(ifr.ifr_name, devname);
+    if (ql_copy_interface_name(&ifr, devname) < 0) {
+        dbg_time("invalid netcard interface name");
+        return -1;
+    }
 
     fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
@@ -663,6 +749,7 @@ int ql_get_netcard_carrier_state(const char *devname)
 
     if (ioctl(fd, SIOCETHTOOL, &ifr) < 0) {
         dbg_time("ioctl('%s') error: errno(%d)(%s)", devname, errno, strerror(errno));
+        close(fd);
         return -1;
     }
 
@@ -677,80 +764,208 @@ int ql_get_netcard_carrier_state(const char *devname)
 static void *catch_log(void *arg)
 {
     PROFILE_T *profile = (PROFILE_T *)arg;
-    int nreads = 0;
-    char tbuff[256+32];
+    ssize_t nreads;
+    char tbuff[256];
     char filter[32];
-    size_t tsize = strlen(get_time()) + 1;
+    char timestamp[32];
 
     snprintf(filter, sizeof(filter), ":%d:%03d:", profile->usb_dev.busnum, profile->usb_dev.devnum);
 
-    while(1) {
-        nreads = read(profile->usbmon_fd, tbuff + tsize, sizeof(tbuff) - tsize - 1);
+    while (!atomic_load_explicit(&s_usbmon_stop, memory_order_relaxed)) {
+        struct pollfd pollfd = {profile->usbmon_fd, POLLIN, 0};
+        int poll_ret = s_usbmon_ops->poll_fn(&pollfd, 1, 500);
+
+        if (poll_ret < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (poll_ret == 0)
+            continue;
+        if ((pollfd.revents & POLLIN) == 0)
+            break;
+
+        nreads = s_usbmon_ops->read_fn(profile->usbmon_fd, tbuff,
+            sizeof(tbuff) - 1);
         if (nreads <= 0) {
-            if (nreads == -1 && errno == EINTR)
+            if (nreads == -1 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
                 continue;
             break;
         }
 
-        tbuff[tsize+nreads] = '\0';   // printf("%s", buff);
+        tbuff[nreads] = '\0';
 
-        if (!strstr(tbuff+tsize, filter))
+        if (!strstr(tbuff, filter))
             continue;
 
-        snprintf(tbuff, sizeof(tbuff), "%s", get_time());
-        tbuff[tsize-1] = ' ';
-
-        fwrite(tbuff, strlen(tbuff), 1, profile->usbmon_logfile_fp);
+        snprintf(timestamp, sizeof(timestamp), "%s ", get_time());
+        if (s_usbmon_ops->fwrite_fn(timestamp, 1,
+            strnlen(timestamp, sizeof(timestamp)),
+            profile->usbmon_logfile_fp) !=
+            strnlen(timestamp, sizeof(timestamp)) ||
+            s_usbmon_ops->fwrite_fn(tbuff, 1, (size_t)nreads,
+            profile->usbmon_logfile_fp) != (size_t)nreads)
+            break;
     }
 
     return NULL;
 }
 
-int ql_capture_usbmon_log(PROFILE_T *profile, const char *log_path)
+int ql_capture_usbmon_log_with_ops(PROFILE_T *profile, const char *log_path,
+    const struct ql_usbmon_ops *ops)
 {
     char usbmon_path[256];
-    pthread_t pt;
-    pthread_attr_t attr;
+    char copy_buffer[4096];
+    size_t nread;
+    FILE *usb_devices_fp = NULL;
+    int ret;
 
-    if (access("/sys/module/usbmon", F_OK)) {
+    if (!profile || !log_path || !ops)
+        return -1;
+    if (s_usbmon_thread_started || s_usbmon_fd_valid) {
+        dbg_time("usbmon logger is already running");
+        return -1;
+    }
+
+    profile->usbmon_fd = -1;
+    profile->usbmon_logfile_fp = NULL;
+    atomic_store_explicit(&s_usbmon_stop, 0, memory_order_relaxed);
+
+    if (ops->access_fn("/sys/module/usbmon", F_OK)) {
         dbg_time("usbmon is not load, please execute \"modprobe usbmon\" or \"insmod usbmon.ko\"");
         return -1;
     }
 
-    if (access("/sys/kernel/debug/usb", F_OK)) {
+    if (ops->access_fn("/sys/kernel/debug/usb", F_OK)) {
         dbg_time("debugfs is not mount, please execute \"mount -t debugfs none_debugs /sys/kernel/debug\"");
         return -1;
     }
 
     snprintf(usbmon_path, sizeof(usbmon_path), "/sys/kernel/debug/usb/usbmon/%du", profile->usb_dev.busnum);
-    profile->usbmon_fd = open(usbmon_path, O_RDONLY);
+    profile->usbmon_fd = ops->open_fn(usbmon_path, O_RDONLY | O_NONBLOCK);
     if (profile->usbmon_fd < 0) {
         dbg_time("open %s error(%d) (%s)", usbmon_path, errno, strerror(errno));
         return -1;
     }
+    s_usbmon_fd_valid = 1;
 
-    snprintf(usbmon_path, sizeof(usbmon_path), "cat /sys/kernel/debug/usb/devices >> %s", log_path);
-    if (system(usbmon_path) == -1) {};
-
-    profile->usbmon_logfile_fp = fopen(log_path, "wb");
+    profile->usbmon_logfile_fp = ops->fopen_fn(log_path, "wb");
     if (!profile->usbmon_logfile_fp) {
-      dbg_time("open %s error(%d) (%s)", log_path, errno, strerror(errno));
-      close(profile->usbmon_fd);
-      profile->usbmon_fd = -1;
-      return -1;
+        dbg_time("open %s error(%d) (%s)", log_path, errno, strerror(errno));
+        goto error;
     }
 
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    usb_devices_fp = ops->fopen_fn("/sys/kernel/debug/usb/devices", "r");
+    if (!usb_devices_fp) {
+        dbg_time("open /sys/kernel/debug/usb/devices error(%d) (%s)", errno, strerror(errno));
+        goto error;
+    }
 
-    pthread_create(&pt, &attr, catch_log, (void *)profile);
+    while ((nread = ops->fread_fn(copy_buffer, 1, sizeof(copy_buffer),
+        usb_devices_fp)) != 0) {
+        if (ops->fwrite_fn(copy_buffer, 1, nread,
+            profile->usbmon_logfile_fp) != nread) {
+            dbg_time("write %s error(%d) (%s)", log_path, errno, strerror(errno));
+            goto error;
+        }
+    }
+    if (ops->ferror_fn(usb_devices_fp)) {
+        dbg_time("read /sys/kernel/debug/usb/devices error(%d) (%s)", errno, strerror(errno));
+        goto error;
+    }
+    ops->fclose_fn(usb_devices_fp);
+    usb_devices_fp = NULL;
+
+    s_usbmon_ops = ops;
+    s_usbmon_profile = profile;
+    ret = ops->thread_create_fn(&s_usbmon_thread, NULL, catch_log,
+        (void *)profile);
+    if (ret != 0) {
+        dbg_time("create usbmon log thread error(%d) (%s)", ret, strerror(ret));
+        goto error;
+    }
+    s_usbmon_thread_started = 1;
 
     return 0;
+
+error:
+    if (usb_devices_fp)
+        ops->fclose_fn(usb_devices_fp);
+    if (profile->usbmon_logfile_fp) {
+        ops->fclose_fn(profile->usbmon_logfile_fp);
+        profile->usbmon_logfile_fp = NULL;
+    }
+    if (s_usbmon_fd_valid) {
+        ops->close_fn(profile->usbmon_fd);
+        profile->usbmon_fd = -1;
+        s_usbmon_fd_valid = 0;
+    }
+    s_usbmon_ops = NULL;
+    s_usbmon_profile = NULL;
+    atomic_store_explicit(&s_usbmon_stop, 0, memory_order_relaxed);
+    return -1;
 }
 
-void ql_stop_usbmon_log(PROFILE_T *profile) {
-    if (profile->usbmon_fd > 0)
-        close(profile->usbmon_fd);
-    if (profile->usbmon_logfile_fp)
-        fclose(profile->usbmon_logfile_fp);
+void ql_stop_usbmon_log_with_ops(PROFILE_T *profile,
+    const struct ql_usbmon_ops *ops) {
+    PROFILE_T *active_profile = s_usbmon_profile ? s_usbmon_profile : profile;
+    const struct ql_usbmon_ops *active_ops = s_usbmon_ops ? s_usbmon_ops : ops;
+
+    if (!active_profile || !active_ops)
+        return;
+    if (s_usbmon_thread_started) {
+        int ret;
+
+        atomic_store_explicit(&s_usbmon_stop, 1, memory_order_relaxed);
+        ret = active_ops->thread_join_fn(s_usbmon_thread, NULL);
+        if (ret != 0) {
+            dbg_time("join usbmon log thread error(%d) (%s)", ret, strerror(ret));
+            return;
+        }
+        s_usbmon_thread_started = 0;
+    }
+
+    if (s_usbmon_fd_valid) {
+        active_ops->close_fn(active_profile->usbmon_fd);
+        active_profile->usbmon_fd = -1;
+        s_usbmon_fd_valid = 0;
+    }
+    if (active_profile->usbmon_logfile_fp) {
+        active_ops->fclose_fn(active_profile->usbmon_logfile_fp);
+        active_profile->usbmon_logfile_fp = NULL;
+    }
+    s_usbmon_ops = NULL;
+    s_usbmon_profile = NULL;
+    atomic_store_explicit(&s_usbmon_stop, 0, memory_order_relaxed);
+}
+
+static int usbmon_open(const char *path, int flags)
+{
+    return open(path, flags);
+}
+
+static const struct ql_usbmon_ops default_usbmon_ops = {
+    access,
+    usbmon_open,
+    fopen,
+    fread,
+    fwrite,
+    ferror,
+    fclose,
+    close,
+    poll,
+    read,
+    pthread_create,
+    pthread_join,
+};
+
+int ql_capture_usbmon_log(PROFILE_T *profile, const char *log_path)
+{
+    return ql_capture_usbmon_log_with_ops(profile, log_path,
+        &default_usbmon_ops);
+}
+
+void ql_stop_usbmon_log(PROFILE_T *profile)
+{
+    ql_stop_usbmon_log_with_ops(profile, &default_usbmon_ops);
 }

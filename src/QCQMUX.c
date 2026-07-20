@@ -335,7 +335,6 @@ static const char * qmi_name_get(const QMI_NAME_T *table, size_t size, int type,
 
 void dump_tlv(PQCQMUX_MSG_HDR pQMUXMsgHdr) {
     int TLVFind = 0;
-    int i;
     //dbg("QCQMUX_TLV-----------------------------------\n");
     //dbg("{Type,\tLength,\tValue}\n");
 
@@ -346,11 +345,8 @@ void dump_tlv(PQCQMUX_MSG_HDR pQMUXMsgHdr) {
 
         //if ((TLVHdr->TLVType == 0x02) && ((USHORT *)(TLVHdr+1))[0])
         {        
-            dbg("{%02x,\t%04x,\t", TLVHdr->TLVType, le16_to_cpu(TLVHdr->TLVLength));
-            for (i = 0; i < le16_to_cpu(TLVHdr->TLVLength); i++) {
-                dbg("%02x ", ((UCHAR *)(TLVHdr+1))[i]);
-            }
-            dbg("}\n");
+            dbg("{%02x,\t%04x,\t[redacted]}\n", TLVHdr->TLVType,
+                le16_to_cpu(TLVHdr->TLVLength));
         }
     }  // while
 }
@@ -442,18 +438,15 @@ void dump_qmi(void *dataBuffer, int dataLen)
     PQCQMUX_HDR QMUXHdr = (PQCQMUX_HDR) (QMIHdr + 1);
     PQCQMICTL_MSG_HDR CTLHdr =  (PQCQMICTL_MSG_HDR) (QMIHdr + 1);
 
-    int i;
-
     if (!debug_qmi)
+        return;
+
+    if (dataBuffer == NULL || dataLen < (int)sizeof(QCQMI_HDR))
         return;
 
     pthread_mutex_lock(&dumpQMIMutex);
     line[0] = 0;
-    for (i = 0; i < dataLen; i++) {
-        dbg("%02x ", ((unsigned char *)dataBuffer)[i]);
-    }
-    dbg_time("%s", line);
-    line[0] = 0;
+    dbg("QMI frame length: %d\n", dataLen);
     
     //dbg("QCQMI_HDR-----------------------------------------");
     //dbg("IFType:             %02x\t\t%s", QMIHdr->IFType, QMI_NAME(qmi_IFType, QMIHdr->IFType));
@@ -462,9 +455,11 @@ void dump_qmi(void *dataBuffer, int dataLen)
     //dbg("QMIType:            %02x\t\t%s", QMIHdr->QMIType, QMI_NAME(qmi_QMIType, QMIHdr->QMIType));
     //dbg("ClientId:           %02x", QMIHdr->ClientId);
 
-    if (QMIHdr->QMIType == QMUX_TYPE_CTL) {
+    if (QMIHdr->QMIType == QMUX_TYPE_CTL &&
+        dataLen >= (int)(sizeof(QCQMI_HDR) + sizeof(QCQMICTL_MSG_HDR))) {
         dump_ctl(CTLHdr);
-    } else {
+    } else if (dataLen >= (int)(sizeof(QCQMI_HDR) + sizeof(QCQMUX_HDR) +
+            sizeof(QCQMUX_MSG_HDR))) {
         dump_qmux(QMIHdr->QMIType, QMUXHdr);
     }
     dbg_time("%s", line);

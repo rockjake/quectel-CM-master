@@ -318,6 +318,7 @@ extern int pthread_cond_timeout_np(pthread_cond_t *cond, pthread_mutex_t * mutex
 extern int QmiThreadSendQMITimeout(PQCQMIMSG pRequest, PQCQMIMSG *ppResponse, unsigned msecs, const char *funcname);
 #define QmiThreadSendQMI(pRequest, ppResponse) QmiThreadSendQMITimeout(pRequest, ppResponse, 30 * 1000, __func__)
 extern void QmiThreadRecvQMI(PQCQMIMSG pResponse);
+extern void QmiThreadRecvQMIWithLength(PQCQMIMSG pResponse, size_t received_len);
 extern void udhcpc_start(PROFILE_T *profile);
 extern void udhcpc_stop(PROFILE_T *profile);
 extern void ql_set_driver_link_state(PROFILE_T *profile, int link_state);

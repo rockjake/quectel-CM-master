@@ -180,23 +180,37 @@ static int create_local_server(const char *name) {
 
 static void accept_qmi_connection(int serverfd) {
     int clientfd = -1;
+    int flags;
     unsigned char addr[128];
     socklen_t alen = sizeof(addr);
     QMI_PROXY_CONNECTION *qmi_con;
 
     clientfd = accept(serverfd, (struct sockaddr *)addr, &alen);
-
-    qmi_con = (QMI_PROXY_CONNECTION *)malloc(sizeof(QMI_PROXY_CONNECTION));
-    if (qmi_con) {
-        qlist_init(&qmi_con->qnode);
-        qlist_init(&qmi_con->client_qnode);
-        qmi_con->ClientFd= clientfd;
-        qmi_con->AccessTime = 0;
-        dprintf("+++ ClientFd=%d\n", qmi_con->ClientFd);
-        qlist_add_tail(&qmi_proxy_connection, &qmi_con->qnode);
+    if (clientfd < 0) {
+        dprintf("accept failed: %s\n", strerror(errno));
+        return;
     }
 
-    cfmakenoblock(clientfd);
+    qmi_con = (QMI_PROXY_CONNECTION *)malloc(sizeof(QMI_PROXY_CONNECTION));
+    if (!qmi_con) {
+        close(clientfd);
+        return;
+    }
+
+    flags = fcntl(clientfd, F_GETFL);
+    if (flags < 0 || fcntl(clientfd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        dprintf("fcntl set client(%d) NONBLOCK attribute failed: %s\n", clientfd, strerror(errno));
+        free(qmi_con);
+        close(clientfd);
+        return;
+    }
+
+    qlist_init(&qmi_con->qnode);
+    qlist_init(&qmi_con->client_qnode);
+    qmi_con->ClientFd= clientfd;
+    qmi_con->AccessTime = 0;
+    dprintf("+++ ClientFd=%d\n", qmi_con->ClientFd);
+    qlist_add_tail(&qmi_proxy_connection, &qmi_con->qnode);
 }
 
 static void cleanup_qmi_connection(int clientfd, int clientDisconnect) {
@@ -240,14 +254,16 @@ static void cleanup_qmi_connection(int clientfd, int clientDisconnect) {
                 free(qmi_client);
             }
            
-            qlist_for_each(qmi_node, &qmi_proxy_ctl_msg) {
+            qmi_node = qmi_proxy_ctl_msg.next;
+            while (qmi_node != &qmi_proxy_ctl_msg) {
+                struct qlistnode *next_node = qmi_node->next;
                 QMI_PROXY_MSG *qmi_msg = qnode_to_item(qmi_node, QMI_PROXY_MSG, qnode);
 
                 if (qmi_msg->ClientFd == qmi_con->ClientFd) {
                     qlist_remove(&qmi_msg->qnode);
                     free(qmi_msg);
-                    break;
-                 }
+                }
+                qmi_node = next_node;
             }
 
             dprintf("--- ClientFd=%d\n", qmi_con->ClientFd);    
@@ -259,9 +275,12 @@ static void cleanup_qmi_connection(int clientfd, int clientDisconnect) {
     }
 }
 
-static void get_client_id(QMI_PROXY_CONNECTION *qmi_con, PQMICTL_GET_CLIENT_ID_RESP_MSG pClient) {
+static int get_client_id(QMI_PROXY_CONNECTION *qmi_con, PQMICTL_GET_CLIENT_ID_RESP_MSG pClient) {
     if (pClient->QMIResult == 0 && pClient->QMIError == 0) {
         QMI_PROXY_CLINET *qmi_client = (QMI_PROXY_CLINET *)malloc(sizeof(QMI_PROXY_CLINET));
+
+        if (!qmi_client)
+            return -1;
 
         qlist_init(&qmi_client->qnode);
         qmi_client->QMIType = pClient->QMIType;
@@ -271,6 +290,8 @@ static void get_client_id(QMI_PROXY_CONNECTION *qmi_con, PQMICTL_GET_CLIENT_ID_R
         dprintf("+++ ClientFd=%d QMIType=%d ClientId=%d\n", qmi_con->ClientFd, qmi_client->QMIType, qmi_client->ClientId);
         qlist_add_tail(&qmi_con->client_qnode, &qmi_client->qnode);
     }
+
+    return 0;
 }
 
 static void release_client_id(QMI_PROXY_CONNECTION *qmi_con, PQMICTL_RELEASE_CLIENT_ID_RESP_MSG pClient) {
@@ -342,6 +363,7 @@ static int send_qmi_to_client(PQCQMIMSG pQMI, int clientFd) {
 
 static void recv_qmi_from_dev(PQCQMIMSG pQMI) {
     struct qlistnode *con_node, *client_node;
+    int cleanup_clientfd = -1;
 
     if (qmi_proxy_server_fd == -1) {
         qmi_sync_done = 1;
@@ -371,7 +393,10 @@ static void recv_qmi_from_dev(PQCQMIMSG pQMI) {
                             send_qmi_to_client(pQMI, qmi_msg->ClientFd);
 
                             if (le16toh(pQMI->CTLMsg.QMICTLMsgHdrRsp.QMICTLType) == QMICTL_GET_CLIENT_ID_RESP) {
-                                get_client_id(qmi_con, &pQMI->CTLMsg.GetClientIdRsp);                                                        
+                                if (get_client_id(qmi_con, &pQMI->CTLMsg.GetClientIdRsp) < 0) {
+                                    cleanup_clientfd = qmi_con->ClientFd;
+                                    break;
+                                }
                             }
                             else if (le16toh(pQMI->CTLMsg.QMICTLMsgHdrRsp.QMICTLType) == QMICTL_RELEASE_CLIENT_ID_RESP) {
                                 release_client_id(qmi_con, &pQMI->CTLMsg.ReleaseClientIdRsp);
@@ -384,6 +409,9 @@ static void recv_qmi_from_dev(PQCQMIMSG pQMI) {
 
                 qlist_remove(&qmi_msg->qnode);
                 free(qmi_msg);
+
+                if (cleanup_clientfd >= 0)
+                    cleanup_qmi_connection(cleanup_clientfd, 1);
 
                 if (!qlist_empty(&qmi_proxy_ctl_msg)) {
                     QMI_PROXY_MSG *qmi_msg = qnode_to_item(qlist_head(&qmi_proxy_ctl_msg), QMI_PROXY_MSG, qnode);
@@ -427,6 +455,10 @@ static int recv_qmi_from_client(PQCQMIMSG pQMI, unsigned size, int clientfd) {
         }
 
         qmi_msg = malloc(sizeof(QMI_PROXY_MSG) + size);
+        if (!qmi_msg) {
+            cleanup_qmi_connection(clientfd, 1);
+            return -1;
+        }
         qlist_init(&qmi_msg->qnode);
         qmi_msg->ClientFd = clientfd;
         memcpy(qmi_msg->qmi, pQMI, size);

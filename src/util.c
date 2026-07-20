@@ -245,6 +245,7 @@ pid_t getpid_by_pdp(int pdp, const char* program_name)
         char cmdline[512] = {0};
 
 		for (i = 0; i < (int)gt.gl_pathc; i++) {
+            memset(cmdline, 0, sizeof(cmdline));
             fd = open(gt.gl_pathv[i], O_RDONLY);
             if (fd == -1) {
                 dbg_time("open %s failed, errno = %d(%s)", gt.gl_pathv[i], errno, strerror(errno));
@@ -252,10 +253,12 @@ pid_t getpid_by_pdp(int pdp, const char* program_name)
                 return -1;
             }
             
-            nreads = read(fd, cmdline, sizeof(cmdline));
+            nreads = read(fd, cmdline, sizeof(cmdline) - 1);
+            close(fd);
             if (nreads > 0) {
                 int pos = 0;
-                while (pos < nreads-1) {
+                cmdline[nreads] = '\0';
+                while (pos < nreads) {
                     if (cmdline[pos] == '\0')
                         cmdline[pos] = ' ';  // space
                     pos++;
@@ -264,19 +267,13 @@ pid_t getpid_by_pdp(int pdp, const char* program_name)
             }
 
             if (strstr(cmdline, program_name) && strstr(cmdline, filter)) {
-            	char path[64] = {0};
-            	char pidstr[64] = {0};
-            	char *p;
-            	
+                int parsed_pid;
+
                 dbg_time("%s: %s", gt.gl_pathv[i], cmdline);
-            	strcpy(path, gt.gl_pathv[i]);
-            	p = strstr(gt.gl_pathv[i], "/cmdline");
-            	*p = '\0';
-            	while (*(--p) != '/') ;
-            		
-            	strcpy(pidstr, p+1);
-            	pid = atoi(pidstr);
-            	globfree(&gt);
+                if (sscanf(gt.gl_pathv[i], "/proc/%d/cmdline", &parsed_pid) != 1)
+                    continue;
+                pid = (pid_t)parsed_pid;
+                globfree(&gt);
                 
                 return pid;
             }

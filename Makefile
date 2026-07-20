@@ -31,6 +31,7 @@ define Build/Prepare
 endef
 
 define Build/Compile
+	$(MAKE) -C $(PKG_BUILD_DIR) clean
 	$(MAKE) -C $(PKG_BUILD_DIR) \
 		$(TARGET_CONFIGURE_OPTS) \
 		CFLAGS="$(TARGET_CFLAGS)" \

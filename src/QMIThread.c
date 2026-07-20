@@ -52,12 +52,6 @@ static uint32_t WdsConnectionIPv6Handle = 0;
 static int s_is_cdma = 0;
 static int s_5g_type = WWAN_DATA_CLASS_NONE;
 static int s_hdr_personality = 0; // 0x01-HRPD, 0x02-eHRPD
-static char *qstrcpy(char *to, const char *from) { //no __strcpy_chk
-	char *save = to;
-	for (; (*to = *from) != '\0'; ++from, ++to);
-	return(save);
-}
-
 static void uchar2char(char *dst_ptr, size_t dst_len, const UCHAR *src_ptr, size_t src_len) { 
     size_t copy = MIN(dst_len-1, src_len);
 
@@ -68,27 +62,108 @@ static void uchar2char(char *dst_ptr, size_t dst_len, const UCHAR *src_ptr, size
 
 static int s_9x07 = 1;
 
-typedef USHORT (*CUSTOMQMUX)(PQMUX_MSG pMUXMsg, void *arg);
+typedef size_t (*CUSTOMQMUX)(PQMUX_MSG pMUXMsg, size_t capacity, void *arg);
 
-// To retrieve the ith (Index) TLV
-PQMI_TLV_HDR GetTLV (PQCQMUX_MSG_HDR pQMUXMsgHdr, int TLVType) {
+#define QMI_MAX_PROFILE_COUNT 42
+
+static int qmux_size_add(size_t *total, size_t amount, size_t capacity)
+{
+    if (*total > capacity || amount > capacity - *total)
+        return -EMSGSIZE;
+    *total += amount;
+    return 0;
+}
+
+static int qmux_string_size_add(size_t *total, const char *value,
+    size_t capacity)
+{
+    size_t length;
+
+    if (value == NULL)
+        return 0;
+    length = strlen(value);
+    if (length > UINT16_MAX ||
+        qmux_size_add(total, sizeof(QMI_TLV_HDR), capacity) != 0 ||
+        qmux_size_add(total, length, capacity) != 0)
+        return -EMSGSIZE;
+    return 0;
+}
+
+PQMI_TLV_HDR GetTLVBounded(PQCQMUX_MSG_HDR pQMUXMsgHdr, size_t available,
+    int TLVType) {
     int TLVFind = 0;
-    USHORT Length = le16_to_cpu(pQMUXMsgHdr->Length);
-    PQMI_TLV_HDR pTLVHdr = (PQMI_TLV_HDR)(pQMUXMsgHdr + 1);
+    size_t Length;
+    PQMI_TLV_HDR pTLVHdr;
+
+    if (pQMUXMsgHdr == NULL || available < sizeof(*pQMUXMsgHdr))
+        return NULL;
+    Length = le16_to_cpu(pQMUXMsgHdr->Length);
+    if (Length > available - sizeof(*pQMUXMsgHdr))
+        return NULL;
+    pTLVHdr = (PQMI_TLV_HDR)(pQMUXMsgHdr + 1);
 
     while (Length >= sizeof(QMI_TLV_HDR)) {
+        size_t TLVLength = le16_to_cpu(pTLVHdr->TLVLength);
+
+        if (TLVLength > Length - sizeof(QMI_TLV_HDR))
+            return NULL;
         TLVFind++;
         if (TLVType > 0x1000) {
             if ((TLVFind + 0x1000) == TLVType)
                 return pTLVHdr;
-        } else  if (pTLVHdr->TLVType == TLVType) {
+        } else if (pTLVHdr->TLVType == TLVType) {
             return pTLVHdr;
         }
-        Length -= (le16_to_cpu((pTLVHdr->TLVLength)) + sizeof(QMI_TLV_HDR));
-        pTLVHdr = (PQMI_TLV_HDR)(((UCHAR *)pTLVHdr) + le16_to_cpu(pTLVHdr->TLVLength) + sizeof(QMI_TLV_HDR));
+        Length -= TLVLength + sizeof(QMI_TLV_HDR);
+        pTLVHdr = (PQMI_TLV_HDR)((UCHAR *)pTLVHdr + TLVLength + sizeof(QMI_TLV_HDR));
     }
+    return NULL;
+}
 
-   return NULL;
+// To retrieve the ith (Index) TLV
+PQMI_TLV_HDR GetTLV (PQCQMUX_MSG_HDR pQMUXMsgHdr, int TLVType) {
+    if (pQMUXMsgHdr == NULL)
+        return NULL;
+    return GetTLVBounded(pQMUXMsgHdr,
+        sizeof(*pQMUXMsgHdr) + le16_to_cpu(pQMUXMsgHdr->Length), TLVType);
+}
+
+int DecodeProfileList(const QMI_TLV_HDR *tlv, size_t available,
+    UCHAR indices[QMI_MAX_PROFILE_COUNT], size_t *count)
+{
+    const UCHAR *cursor;
+    size_t remaining;
+    size_t profile_count;
+    size_t index;
+
+    if (tlv == NULL || indices == NULL || count == NULL ||
+        available < sizeof(*tlv))
+        return -EINVAL;
+    remaining = le16_to_cpu(tlv->TLVLength);
+    if (remaining > available - sizeof(*tlv) || remaining < 1)
+        return -EINVAL;
+    cursor = (const UCHAR *)(tlv + 1);
+    profile_count = *cursor++;
+    remaining--;
+    if (profile_count > QMI_MAX_PROFILE_COUNT)
+        return -EINVAL;
+
+    for (index = 0; index < profile_count; index++) {
+        size_t name_length;
+
+        if (remaining < 3)
+            return -EINVAL;
+        indices[index] = cursor[1];
+        name_length = cursor[2];
+        cursor += 3;
+        remaining -= 3;
+        if (name_length > remaining)
+            return -EINVAL;
+        cursor += name_length;
+        remaining -= name_length;
+    }
+    *count = profile_count;
+    return 0;
 }
 
 static USHORT GetQMUXTransactionId(void) {
@@ -99,11 +174,12 @@ static USHORT GetQMUXTransactionId(void) {
 }
 
 static PQCQMIMSG ComposeQMUXMsg(UCHAR QMIType, USHORT Type, CUSTOMQMUX customQmuxMsgFunction, void *arg) {
-    UCHAR QMIBuf[WDM_DEFAULT_BUFSIZE];
-    PQCQMIMSG pRequest = (PQCQMIMSG)QMIBuf;
-    int Length;
+    QCQMIMSG scratch;
+    PQCQMIMSG pRequest = &scratch;
+    size_t QMUXPayloadLength;
+    size_t QMILength;
 
-    memset(QMIBuf, 0x00, sizeof(QMIBuf));
+    memset(&scratch, 0x00, sizeof(scratch));
     pRequest->QMIHdr.IFType = USB_CTL_MSG_TYPE_QMI;
     pRequest->QMIHdr.CtlFlags = 0x00;
     pRequest->QMIHdr.QMIType = QMIType;
@@ -111,27 +187,51 @@ static PQCQMIMSG ComposeQMUXMsg(UCHAR QMIType, USHORT Type, CUSTOMQMUX customQmu
     pRequest->MUXMsg.QMUXHdr.CtlFlags = QMUX_CTL_FLAG_SINGLE_MSG | QMUX_CTL_FLAG_TYPE_CMD;
     pRequest->MUXMsg.QMUXHdr.TransactionId = cpu_to_le16(GetQMUXTransactionId());
     pRequest->MUXMsg.QMUXMsgHdr.Type = cpu_to_le16(Type);
-    if (customQmuxMsgFunction)
-        pRequest->MUXMsg.QMUXMsgHdr.Length = cpu_to_le16(customQmuxMsgFunction(&pRequest->MUXMsg, arg) - sizeof(QCQMUX_MSG_HDR));
-    else
-        pRequest->MUXMsg.QMUXMsgHdr.Length = cpu_to_le16(0x0000);
+    if (customQmuxMsgFunction) {
+        size_t callbackCapacity = WDM_DEFAULT_BUFSIZE - sizeof(QCQMI_HDR) -
+            sizeof(QCQMUX_HDR);
+        size_t callbackLength = customQmuxMsgFunction(&pRequest->MUXMsg,
+            callbackCapacity, arg);
 
-    pRequest->QMIHdr.Length = cpu_to_le16(le16_to_cpu(pRequest->MUXMsg.QMUXMsgHdr.Length) + sizeof(QCQMUX_MSG_HDR) + sizeof(QCQMUX_HDR)
-        + sizeof(QCQMI_HDR) - 1);
-    Length = le16_to_cpu(pRequest->QMIHdr.Length) + 1;
+        if (callbackLength < sizeof(QCQMUX_MSG_HDR) ||
+            callbackLength > callbackCapacity) {
+            dbg_time("%s invalid callback message length %zu", __func__, callbackLength);
+            return NULL;
+        }
+        QMUXPayloadLength = callbackLength - sizeof(QCQMUX_MSG_HDR);
+    } else {
+        QMUXPayloadLength = 0;
+    }
 
-    pRequest = (PQCQMIMSG)malloc(Length);
+    if (QMUXPayloadLength > SIZE_MAX - sizeof(QCQMUX_MSG_HDR) ||
+        QMUXPayloadLength + sizeof(QCQMUX_MSG_HDR) > SIZE_MAX - sizeof(QCQMUX_HDR) ||
+        QMUXPayloadLength + sizeof(QCQMUX_MSG_HDR) + sizeof(QCQMUX_HDR) > SIZE_MAX - sizeof(QCQMI_HDR) + 1) {
+        dbg_time("%s message length overflow", __func__);
+        return NULL;
+    }
+    QMILength = QMUXPayloadLength + sizeof(QCQMUX_MSG_HDR) + sizeof(QCQMUX_HDR) + sizeof(QCQMI_HDR) - 1;
+    if (QMILength > UINT16_MAX || QMILength + 1 > WDM_DEFAULT_BUFSIZE) {
+        dbg_time("%s message length %zu exceeds QMI buffer", __func__, QMILength);
+        return NULL;
+    }
+
+    pRequest->MUXMsg.QMUXMsgHdr.Length = cpu_to_le16(QMUXPayloadLength);
+    pRequest->QMIHdr.Length = cpu_to_le16(QMILength);
+
+    pRequest = (PQCQMIMSG)malloc(QMILength + 1);
     if (pRequest == NULL) {
         dbg_time("%s fail to malloc", __func__);
     } else {
-        memcpy(pRequest, QMIBuf, Length);
+        memcpy(pRequest, &scratch, QMILength + 1);
     }
 
     return pRequest;
 }
 
 #if 0
-static USHORT NasSetEventReportReq(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t NasSetEventReportReq(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
+    if (capacity < sizeof(QMINAS_SET_EVENT_REPORT_REQ_MSG)) return 0;
+    (void)arg;
     pMUXMsg->SetEventReportReq.TLVType = 0x10;
     pMUXMsg->SetEventReportReq.TLVLength = 0x04;
     pMUXMsg->SetEventReportReq.ReportSigStrength = 0x00;
@@ -141,7 +241,9 @@ static USHORT NasSetEventReportReq(PQMUX_MSG pMUXMsg, void *arg) {
     return sizeof(QMINAS_SET_EVENT_REPORT_REQ_MSG);
 }
 
-static USHORT WdsSetEventReportReq(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t WdsSetEventReportReq(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
+    if (capacity < sizeof(QMIWDS_SET_EVENT_REPORT_REQ_MSG)) return 0;
+    (void)arg;
     pMUXMsg->EventReportReq.TLVType = 0x10;          // 0x10 -- current channel rate indicator
     pMUXMsg->EventReportReq.TLVLength = 0x0001;        // 1
     pMUXMsg->EventReportReq.Mode = 0x00;             // 0-do not report; 1-report when rate changes
@@ -161,9 +263,14 @@ static USHORT WdsSetEventReportReq(PQMUX_MSG pMUXMsg, void *arg) {
     return sizeof(QMIWDS_SET_EVENT_REPORT_REQ_MSG);
 }
 
-static USHORT DmsSetEventReportReq(PQMUX_MSG pMUXMsg) {
+static size_t DmsSetEventReportReq(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
     PPIN_STATUS pPinState = (PPIN_STATUS)(&pMUXMsg->DmsSetEventReportReq + 1);
     PUIM_STATE pUimState = (PUIM_STATE)(pPinState + 1);
+    size_t required = sizeof(QMIDMS_SET_EVENT_REPORT_REQ_MSG) +
+        sizeof(PIN_STATUS) + sizeof(UIM_STATE);
+
+    if (capacity < required) return 0;
+    (void)arg;
     // Pin State
     pPinState->TLVType = 0x12;
     pPinState->TLVLength = 0x01;
@@ -176,7 +283,7 @@ static USHORT DmsSetEventReportReq(PQMUX_MSG pMUXMsg) {
 }
 #endif
 
-static USHORT WdsStartNwInterfaceReq(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t WdsStartNwInterfaceReq(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
     PQMIWDS_TECHNOLOGY_PREFERECE pTechPref;
     PQMIWDS_AUTH_PREFERENCE pAuthPref;
     PQMIWDS_USERNAME pUserName;
@@ -186,14 +293,43 @@ static USHORT WdsStartNwInterfaceReq(PQMUX_MSG pMUXMsg, void *arg) {
     USHORT TLVLength = 0;
     UCHAR *pTLV;
     PROFILE_T *profile = (PROFILE_T *)arg;
-    const char *profile_user = profile->user;
-    const char *profile_pd = profile->pd;
-    int profile_auth = profile->auth;
+    const char *profile_user;
+    const char *profile_pd;
+    int profile_auth;
+    size_t required = sizeof(QMIWDS_START_NETWORK_INTERFACE_REQ_MSG);
+
+    if (profile == NULL)
+        return 0;
+    profile_user = profile->user;
+    profile_pd = profile->pd;
+    profile_auth = profile->auth;
 
     if (s_is_cdma && (profile_user == NULL || profile_user[0] == '\0') && (profile_pd == NULL || profile_pd[0] == '\0')) {
         profile_user = "ctnet@mycdma.cn";
         profile_pd = "vnet.mobi";
         profile_auth = 2; //chap
+    }
+
+    if (qmux_size_add(&required, sizeof(QMIWDS_TECHNOLOGY_PREFERECE), capacity) != 0 ||
+        (!s_is_cdma && qmux_string_size_add(&required, profile->apn, capacity) != 0) ||
+        qmux_string_size_add(&required, profile_user, capacity) != 0 ||
+        qmux_string_size_add(&required, profile_pd, capacity) != 0 ||
+        (profile_user && profile_pd &&
+            qmux_size_add(&required, sizeof(QMIWDS_AUTH_PREFERENCE), capacity) != 0) ||
+        qmux_size_add(&required, sizeof(QMIWDS_IP_FAMILY_TLV), capacity) != 0)
+        return 0;
+    if (profile->usb_dev.idProduct != 0x0316) {
+        if (profile->profile_index && !s_is_cdma &&
+            qmux_size_add(&required, sizeof(QMIWDS_PROFILE_IDENTIFIER), capacity) != 0)
+            return 0;
+    } else {
+        if ((profile->bring_up_by_apn_name &&
+                qmux_size_add(&required, sizeof(QMI_TLV_HDR) + 1, capacity) != 0) ||
+            (profile->bring_up_by_apn_type &&
+                qmux_size_add(&required, sizeof(QMI_TLV_HDR) + 1, capacity) != 0) ||
+            (profile->apn_type &&
+                qmux_size_add(&required, sizeof(QMI_TLV_HDR) + sizeof(uint32_t), capacity) != 0))
+            return 0;
     }
 
     pTLV = (UCHAR *)(&pMUXMsg->StartNwInterfaceReq + 1);
@@ -214,7 +350,7 @@ static USHORT WdsStartNwInterfaceReq(PQMUX_MSG pMUXMsg, void *arg) {
         pApnName = (PQMIWDS_APNNAME)(pTLV + TLVLength);
         pApnName->TLVType = 0x14;
         pApnName->TLVLength = cpu_to_le16(strlen(profile->apn));
-        qstrcpy((char *)&pApnName->ApnName, profile->apn);
+        memcpy(&pApnName->ApnName, profile->apn, strlen(profile->apn));
         TLVLength +=(le16_to_cpu(pApnName->TLVLength) + sizeof(QCQMICTL_TLV_HDR));
     }
 
@@ -223,7 +359,7 @@ static USHORT WdsStartNwInterfaceReq(PQMUX_MSG pMUXMsg, void *arg) {
         pUserName = (PQMIWDS_USERNAME)(pTLV + TLVLength);
         pUserName->TLVType = 0x17;
         pUserName->TLVLength = cpu_to_le16(strlen(profile_user));
-        qstrcpy((char *)&pUserName->UserName, profile_user);
+        memcpy(&pUserName->UserName, profile_user, strlen(profile_user));
         TLVLength += (le16_to_cpu(pUserName->TLVLength) + sizeof(QCQMICTL_TLV_HDR));
     }
 
@@ -232,7 +368,7 @@ static USHORT WdsStartNwInterfaceReq(PQMUX_MSG pMUXMsg, void *arg) {
         pPd = (PQMIWDS_PD)(pTLV + TLVLength);
         pPd->TLVType = 0x18;
         pPd->TLVLength = cpu_to_le16(strlen(profile_pd));
-        qstrcpy((char *)&pPd->Pd, profile_pd);
+        memcpy(&pPd->Pd, profile_pd, strlen(profile_pd));
 	TLVLength += (le16_to_cpu(pPd->TLVLength) + sizeof(QCQMICTL_TLV_HDR));
     }
 
@@ -274,7 +410,7 @@ static USHORT WdsStartNwInterfaceReq(PQMUX_MSG pMUXMsg, void *arg) {
           PQMIWDS_BRINGUP_APNNAME pBring_up_by_apn_name = (PQMIWDS_BRINGUP_APNNAME)(pTLV + TLVLength);        
           pBring_up_by_apn_name->TLVLength = cpu_to_le16(0x01);  
           pBring_up_by_apn_name->TLVType = 0x3C;
-          pBring_up_by_apn_name->bring_up_by_apn_name  =   profile->bring_up_by_apn_name;
+          *((UCHAR *)&pBring_up_by_apn_name->bring_up_by_apn_name) = !!profile->bring_up_by_apn_name;
           TLVLength += (le16_to_cpu(pBring_up_by_apn_name->TLVLength) + sizeof(QCQMICTL_TLV_HDR));
       }
 
@@ -283,23 +419,24 @@ static USHORT WdsStartNwInterfaceReq(PQMUX_MSG pMUXMsg, void *arg) {
           PQMIWDS_BRINGUP_APNTYPE pBring_up_by_apn_type = (PQMIWDS_BRINGUP_APNTYPE)(pTLV + TLVLength); 
           pBring_up_by_apn_type->TLVLength = cpu_to_le16(0x01);  
           pBring_up_by_apn_type->TLVType = 0x3D;
-          pBring_up_by_apn_type->bring_up_by_apn_type  =   profile->bring_up_by_apn_type;
+          *((UCHAR *)&pBring_up_by_apn_type->bring_up_by_apn_type) = !!profile->bring_up_by_apn_type;
           TLVLength += (le16_to_cpu(pBring_up_by_apn_type->TLVLength) + sizeof(QCQMICTL_TLV_HDR));
       }
     
       if(profile->apn_type)
       {
           PQMIWDS_APN_TYPE pApn_type = (PQMIWDS_APN_TYPE)(pTLV + TLVLength); 
-          pApn_type->TLVLength = cpu_to_le32(0x04);  
+          pApn_type->TLVLength = cpu_to_le16(0x04);
           pApn_type->TLVType = 0x38;
           pApn_type->apn_type = cpu_to_le32(profile->apn_type);
           TLVLength += (le16_to_cpu(pApn_type->TLVLength) + sizeof(QCQMICTL_TLV_HDR));
       }  
    }
-      return sizeof(QMIWDS_START_NETWORK_INTERFACE_REQ_MSG) + TLVLength;
+      return required;
 }
 
-static USHORT WdsStopNwInterfaceReq(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t WdsStopNwInterfaceReq(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
+    if (capacity < sizeof(QMIWDS_STOP_NETWORK_INTERFACE_REQ_MSG)) return 0;
     pMUXMsg->StopNwInterfaceReq.TLVType = 0x01;
     pMUXMsg->StopNwInterfaceReq.TLVLength = cpu_to_le16(0x04);
     if (*((int *)arg) == IpFamilyV4)
@@ -309,14 +446,16 @@ static USHORT WdsStopNwInterfaceReq(PQMUX_MSG pMUXMsg, void *arg) {
     return sizeof(QMIWDS_STOP_NETWORK_INTERFACE_REQ_MSG);
 }
 
-static USHORT WdsSetClientIPFamilyPref(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t WdsSetClientIPFamilyPref(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
+    if (capacity < sizeof(QMIWDS_SET_CLIENT_IP_FAMILY_PREF_REQ_MSG)) return 0;
     pMUXMsg->SetClientIpFamilyPrefReq.TLVType = 0x01;
     pMUXMsg->SetClientIpFamilyPrefReq.TLVLength = cpu_to_le16(0x01);
     pMUXMsg->SetClientIpFamilyPrefReq.IpPreference = *((UCHAR *)arg);
     return sizeof(QMIWDS_SET_CLIENT_IP_FAMILY_PREF_REQ_MSG);
 }
 
-static USHORT WdsSetAutoConnect(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t WdsSetAutoConnect(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
+    if (capacity < sizeof(QMIWDS_SET_AUTO_CONNECT_REQ_MSG)) return 0;
     pMUXMsg->SetAutoConnectReq.TLVType = 0x01;
     pMUXMsg->SetAutoConnectReq.TLVLength = cpu_to_le16(0x01);
     pMUXMsg->SetAutoConnectReq.autoconnect_setting = *((UCHAR *)arg);
@@ -332,8 +471,9 @@ enum peripheral_ep_type {
 	DATA_EP_TYPE_BAM_DMUX	= 0x5,
 };
         
-static USHORT WdsSetQMUXBindMuxDataPort(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t WdsSetQMUXBindMuxDataPort(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
     QMAP_SETTING *qmap_settings = (QMAP_SETTING *)arg;
+    if (capacity < sizeof(QMIWDS_BIND_MUX_DATA_PORT_REQ_MSG)) return 0;
 
     pMUXMsg->BindMuxDataPortReq.TLVType = 0x10;
     pMUXMsg->BindMuxDataPortReq.TLVLength = cpu_to_le16(0x08);
@@ -350,14 +490,18 @@ static USHORT WdsSetQMUXBindMuxDataPort(PQMUX_MSG pMUXMsg, void *arg) {
 }
 
 static int qmap_version = 0x05;
-static USHORT WdaSetDataFormat(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t WdaSetDataFormat(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
     QMAP_SETTING *qmap_settings = (QMAP_SETTING *)arg;
+
+    if (capacity < sizeof(QCQMUX_MSG_HDR)) return 0;
 
     if (qmap_settings->rx_urb_size == 0) {
         PQMIWDS_ADMIN_SET_DATA_FORMAT_TLV_QOS pWdsAdminQosTlv;
         PQMIWDS_ADMIN_SET_DATA_FORMAT_TLV linkProto;
         PQMIWDS_ADMIN_SET_DATA_FORMAT_TLV dlTlp;
 
+        if (capacity < sizeof(QCQMUX_MSG_HDR) + sizeof(*pWdsAdminQosTlv) +
+                2 * sizeof(*linkProto)) return 0;
         pWdsAdminQosTlv = (PQMIWDS_ADMIN_SET_DATA_FORMAT_TLV_QOS)(&pMUXMsg->QMUXMsgHdr + 1);
         pWdsAdminQosTlv->TLVType = 0x10;
         pWdsAdminQosTlv->TLVLength = cpu_to_le16(0x0001);
@@ -380,6 +524,7 @@ static USHORT WdaSetDataFormat(PQMUX_MSG pMUXMsg, void *arg) {
     } 
     else {
     //Indicates whether the Quality of Service(QOS) data format is used by the client.
+        if (capacity < sizeof(QMIWDS_ADMIN_SET_DATA_FORMAT_REQ_MSG)) return 0;
         pMUXMsg->SetDataFormatReq.QosDataFormatTlv.TLVType = 0x10;
         pMUXMsg->SetDataFormatReq.QosDataFormatTlv.TLVLength = cpu_to_le16(0x0001);
         pMUXMsg->SetDataFormatReq.QosDataFormatTlv.QOSSetting = 0; /* no-QOS header */
@@ -441,32 +586,64 @@ static USHORT WdaSetDataFormat(PQMUX_MSG pMUXMsg, void *arg) {
 }
 
 #ifdef CONFIG_SIM
-static USHORT DmsUIMVerifyPinReqSend(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t DmsUIMVerifyPinReqSend(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
+    size_t pin_length;
+
+    if (arg == NULL)
+        return 0;
+    pin_length = strlen((const char *)arg);
+    if (pin_length > UINT8_MAX || pin_length > UINT16_MAX - 2 ||
+        sizeof(QMIDMS_UIM_VERIFY_PIN_REQ_MSG) - 1 + pin_length > capacity)
+        return 0;
     pMUXMsg->UIMVerifyPinReq.TLVType = 0x01;
     pMUXMsg->UIMVerifyPinReq.PINID = 0x01; //Pin1, not Puk
-    pMUXMsg->UIMVerifyPinReq.PINLen = strlen((const char *)arg);
-    qstrcpy((char *)&pMUXMsg->UIMVerifyPinReq.PINValue, ((const char *)arg));
-    pMUXMsg->UIMVerifyPinReq.TLVLength = cpu_to_le16(2 + strlen((const char *)arg));
-    return sizeof(QMIDMS_UIM_VERIFY_PIN_REQ_MSG) + (strlen((const char *)arg) - 1);
+    pMUXMsg->UIMVerifyPinReq.PINLen = pin_length;
+    memcpy(&pMUXMsg->UIMVerifyPinReq.PINValue, arg, pin_length);
+    pMUXMsg->UIMVerifyPinReq.TLVLength = cpu_to_le16(2 + pin_length);
+    return sizeof(QMIDMS_UIM_VERIFY_PIN_REQ_MSG) - 1 + pin_length;
 }
 
-static USHORT UimVerifyPinReqSend(PQMUX_MSG pMUXMsg, void *arg)
+static size_t UimVerifyPinReqSend(PQMUX_MSG pMUXMsg, size_t capacity, void *arg)
 {
+    size_t pin_length;
+
+    if (arg == NULL)
+        return 0;
+    pin_length = strlen((const char *)arg);
+    if (pin_length > UINT8_MAX || pin_length > UINT16_MAX - 2 ||
+        sizeof(QMIUIM_VERIFY_PIN_REQ_MSG) - 1 + pin_length > capacity)
+        return 0;
     pMUXMsg->UIMUIMVerifyPinReq.TLVType = 0x01;
     pMUXMsg->UIMUIMVerifyPinReq.TLVLength = cpu_to_le16(0x02);
     pMUXMsg->UIMUIMVerifyPinReq.Session_Type = 0x00;
     pMUXMsg->UIMUIMVerifyPinReq.Aid_Len = 0x00;
     pMUXMsg->UIMUIMVerifyPinReq.TLV2Type = 0x02;
-    pMUXMsg->UIMUIMVerifyPinReq.TLV2Length = cpu_to_le16(2 + strlen((const char *)arg));
+    pMUXMsg->UIMUIMVerifyPinReq.TLV2Length = cpu_to_le16(2 + pin_length);
     pMUXMsg->UIMUIMVerifyPinReq.PINID = 0x01;  //Pin1, not Puk
-    pMUXMsg->UIMUIMVerifyPinReq.PINLen= strlen((const char *)arg);
-    qstrcpy((char *)&pMUXMsg->UIMUIMVerifyPinReq.PINValue, ((const char *)arg));
-    return sizeof(QMIUIM_VERIFY_PIN_REQ_MSG) + (strlen((const char *)arg) - 1);
+    pMUXMsg->UIMUIMVerifyPinReq.PINLen = pin_length;
+    memcpy(&pMUXMsg->UIMUIMVerifyPinReq.PINValue, arg, pin_length);
+    return sizeof(QMIUIM_VERIFY_PIN_REQ_MSG) - 1 + pin_length;
 }
 
 #ifdef CONFIG_IMSI_ICCID
-static USHORT UimReadTransparentIMSIReqSend(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t UimReadTransparentIMSIReqSend(PQMUX_MSG pMUXMsg, size_t capacity,
+    void *arg) {
     PREAD_TRANSPARENT_TLV pReadTransparent;
+    size_t path_length;
+    size_t required;
+
+    if (arg == NULL)
+        return 0;
+    if (!strcmp((char *)arg, "EF_ICCID"))
+        path_length = 2;
+    else if (!strcmp((char *)arg, "EF_IMSI"))
+        path_length = 4;
+    else
+        return 0;
+    required = sizeof(QMIUIM_READ_TRANSPARENT_REQ_MSG) + path_length +
+        sizeof(READ_TRANSPARENT_TLV);
+    if (capacity < required)
+        return 0;
 
     pMUXMsg->UIMUIMReadTransparentReq.TLVType =  0x01;
     pMUXMsg->UIMUIMReadTransparentReq.TLVLength = cpu_to_le16(0x02);
@@ -501,21 +678,23 @@ static USHORT UimReadTransparentIMSIReqSend(PQMUX_MSG pMUXMsg, void *arg) {
     pReadTransparent->Offset = cpu_to_le16(0x00);
     pReadTransparent->Length = cpu_to_le16(0x00);
 
-    return (sizeof(QMIUIM_READ_TRANSPARENT_REQ_MSG) + pMUXMsg->UIMUIMReadTransparentReq.path_len + sizeof(READ_TRANSPARENT_TLV));
+    return required;
 }
 #endif
 #endif
 
 #ifdef CONFIG_APN
 
-static USHORT WdsGetProfileListReqSend(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t WdsGetProfileListReqSend(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
+    if (capacity < sizeof(QMIWDS_GET_PROFILE_LIST_REQ_MSG)) return 0;
     (void)(arg);
     pMUXMsg->GetProfileListReq.Length = cpu_to_le16(sizeof(QMIWDS_GET_PROFILE_LIST_REQ_MSG) - 4);
     return sizeof(QMIWDS_GET_PROFILE_LIST_REQ_MSG);
 }
 
-static USHORT WdsCreateProfileSettingsReqSend(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t WdsCreateProfileSettingsReqSend(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
     PROFILE_T *profile = (PROFILE_T *)arg;
+    if (capacity < sizeof(QMIWDS_CREATE_PROFILE_SETTINGS_REQ_MSG)) return 0;
     pMUXMsg->CreatetProfileSettingsReq.Length = cpu_to_le16(sizeof(QMIWDS_CREATE_PROFILE_SETTINGS_REQ_MSG) - 4);
     pMUXMsg->CreatetProfileSettingsReq.TLVType = 0x01;
     pMUXMsg->CreatetProfileSettingsReq.TLVLength = cpu_to_le16(0x01);
@@ -526,8 +705,9 @@ static USHORT WdsCreateProfileSettingsReqSend(PQMUX_MSG pMUXMsg, void *arg) {
     return sizeof(QMIWDS_CREATE_PROFILE_SETTINGS_REQ_MSG);
 }
 
-static USHORT WdsGetProfileSettingsReqSend(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t WdsGetProfileSettingsReqSend(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
     PROFILE_T *profile = (PROFILE_T *)arg;
+    if (capacity < sizeof(QMIWDS_GET_PROFILE_SETTINGS_REQ_MSG)) return 0;
     pMUXMsg->GetProfileSettingsReq.Length = cpu_to_le16(sizeof(QMIWDS_GET_PROFILE_SETTINGS_REQ_MSG) - 4);
     pMUXMsg->GetProfileSettingsReq.TLVType = 0x01;
     pMUXMsg->GetProfileSettingsReq.TLVLength = cpu_to_le16(0x02);
@@ -536,11 +716,21 @@ static USHORT WdsGetProfileSettingsReqSend(PQMUX_MSG pMUXMsg, void *arg) {
     return sizeof(QMIWDS_GET_PROFILE_SETTINGS_REQ_MSG);
 }
 
-static USHORT WdsModifyProfileSettingsReq(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t WdsModifyProfileSettingsReq(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
     USHORT TLVLength = 0;
     UCHAR *pTLV;
     PROFILE_T *profile = (PROFILE_T *)arg;
     PQMIWDS_PDPTYPE pPdpType;
+    size_t required = sizeof(QMIWDS_MODIFY_PROFILE_SETTINGS_REQ_MSG);
+
+    if (profile == NULL ||
+        qmux_size_add(&required, sizeof(QMIWDS_PDPTYPE), capacity) != 0 ||
+        qmux_string_size_add(&required, profile->apn, capacity) != 0 ||
+        qmux_string_size_add(&required, profile->user, capacity) != 0 ||
+        qmux_string_size_add(&required, profile->pd, capacity) != 0 ||
+        (profile->user && profile->pd &&
+            qmux_size_add(&required, sizeof(QMIWDS_AUTH_PREFERENCE), capacity) != 0))
+        return 0;
 
     pMUXMsg->ModifyProfileSettingsReq.Length = cpu_to_le16(sizeof(QMIWDS_MODIFY_PROFILE_SETTINGS_REQ_MSG) - 4);
     pMUXMsg->ModifyProfileSettingsReq.TLVType = 0x01;
@@ -561,7 +751,7 @@ static USHORT WdsModifyProfileSettingsReq(PQMUX_MSG pMUXMsg, void *arg) {
         PQMIWDS_APNNAME pApnName = (PQMIWDS_APNNAME)(pTLV + TLVLength);
         pApnName->TLVType = 0x14;
         pApnName->TLVLength = cpu_to_le16(strlen(profile->apn));
-        qstrcpy((char *)&pApnName->ApnName, profile->apn);
+        memcpy(&pApnName->ApnName, profile->apn, strlen(profile->apn));
         TLVLength +=(le16_to_cpu(pApnName->TLVLength) + sizeof(QCQMICTL_TLV_HDR));
     }
 
@@ -570,7 +760,7 @@ static USHORT WdsModifyProfileSettingsReq(PQMUX_MSG pMUXMsg, void *arg) {
         PQMIWDS_USERNAME pUserName = (PQMIWDS_USERNAME)(pTLV + TLVLength);
         pUserName->TLVType = 0x1B;
         pUserName->TLVLength = cpu_to_le16(strlen(profile->user));
-        qstrcpy((char *)&pUserName->UserName, profile->user);
+        memcpy(&pUserName->UserName, profile->user, strlen(profile->user));
         TLVLength += (le16_to_cpu(pUserName->TLVLength) + sizeof(QCQMICTL_TLV_HDR));
     }
 
@@ -579,7 +769,7 @@ static USHORT WdsModifyProfileSettingsReq(PQMUX_MSG pMUXMsg, void *arg) {
         PQMIWDS_PD pPd = (PQMIWDS_PD)(pTLV + TLVLength);
         pPd->TLVType = 0x1C;
         pPd->TLVLength = cpu_to_le16(strlen(profile->pd));
-        qstrcpy((char *)&pPd->Pd, profile->pd);
+        memcpy(&pPd->Pd, profile->pd, strlen(profile->pd));
         TLVLength +=(le16_to_cpu(pPd->TLVLength) + sizeof(QCQMICTL_TLV_HDR));
     }
 
@@ -592,12 +782,13 @@ static USHORT WdsModifyProfileSettingsReq(PQMUX_MSG pMUXMsg, void *arg) {
         TLVLength += (le16_to_cpu(pAuthPref->TLVLength) + sizeof(QCQMICTL_TLV_HDR));
     }
 
-    return sizeof(QMIWDS_MODIFY_PROFILE_SETTINGS_REQ_MSG) + TLVLength;
+    return required;
 }
 #endif
 
-static USHORT WdsGetRuntimeSettingReq(PQMUX_MSG pMUXMsg, void *arg)
+static size_t WdsGetRuntimeSettingReq(PQMUX_MSG pMUXMsg, size_t capacity, void *arg)
 {
+    if (capacity < sizeof(QMIWDS_GET_RUNTIME_SETTINGS_REQ_MSG)) return 0;
     (void)arg;
     pMUXMsg->GetRuntimeSettingsReq.TLVType = 0x10;
     pMUXMsg->GetRuntimeSettingsReq.TLVLength = cpu_to_le16(0x04);
@@ -612,8 +803,16 @@ static USHORT WdsGetRuntimeSettingReq(PQMUX_MSG pMUXMsg, void *arg)
     return sizeof(QMIWDS_GET_RUNTIME_SETTINGS_REQ_MSG);
 }
 
-static PQCQMIMSG s_pRequest;
-static PQCQMIMSG s_pResponse;
+static PQCQMIMSG s_pending_request;
+static PQCQMIMSG s_pending_response;
+
+// Requires cm_command_mutex to be held.
+static void clear_pending_qmi_locked(void) {
+    free(s_pending_request);
+    s_pending_request = NULL;
+    free(s_pending_response);
+    s_pending_response = NULL;
+}
 
 static int is_response(const PQCQMIMSG pRequest, const PQCQMIMSG pResponse) {
     if ((pRequest->QMIHdr.QMIType == pResponse->QMIHdr.QMIType)
@@ -631,6 +830,40 @@ static int is_response(const PQCQMIMSG pRequest, const PQCQMIMSG pResponse) {
     return 0;
 }
 
+static int qmi_frame_valid(const PQCQMIMSG response, size_t received_len)
+{
+    size_t declared_len;
+
+    if (response == NULL || received_len < sizeof(QCQMI_HDR) ||
+        response->QMIHdr.IFType != USB_CTL_MSG_TYPE_QMI)
+        return 0;
+    declared_len = (size_t)le16_to_cpu(response->QMIHdr.Length) + 1;
+    if (declared_len != received_len)
+        return 0;
+
+    if (response->QMIHdr.QMIType == QMUX_TYPE_CTL) {
+        size_t payload_offset = sizeof(QCQMI_HDR) + sizeof(QCQMICTL_MSG_HDR);
+
+        if (received_len < payload_offset)
+            return 0;
+        return le16_to_cpu(response->CTLMsg.QMICTLMsgHdr.Length) ==
+            received_len - payload_offset;
+    }
+
+    if (received_len < sizeof(QCQMI_HDR) + sizeof(QCQMUX_HDR) +
+            sizeof(QCQMUX_MSG_HDR))
+        return 0;
+    return le16_to_cpu(response->MUXMsg.QMUXMsgHdr.Length) ==
+        received_len - sizeof(QCQMI_HDR) - sizeof(QCQMUX_HDR) -
+            sizeof(QCQMUX_MSG_HDR);
+}
+
+size_t qmi_qmux_message_available(const PQCQMIMSG response)
+{
+    return (size_t)le16_to_cpu(response->QMIHdr.Length) + 1 -
+        sizeof(QCQMI_HDR) - sizeof(QCQMUX_HDR);
+}
+
 int (*qmidev_send)(PQCQMIMSG pRequest);
 
 int QmiThreadSendQMITimeout(PQCQMIMSG pRequest, PQCQMIMSG *ppResponse, unsigned msecs, const char *funcname) {
@@ -646,53 +879,59 @@ int QmiThreadSendQMITimeout(PQCQMIMSG pRequest, PQCQMIMSG *ppResponse, unsigned 
 
     dump_qmi(pRequest, le16_to_cpu(pRequest->QMIHdr.Length) + 1);
 
-    s_pRequest = pRequest;
-    s_pResponse = NULL;
+    clear_pending_qmi_locked();
+    s_pending_request = pRequest;
 
     ret = qmidev_send(pRequest);
-    if (ret == 0) {
+    if (ret == 0)
         ret = pthread_cond_timeout_np(&cm_command_cond, &cm_command_mutex, msecs);
-        if (!ret) {
-            if (s_pResponse && ppResponse) {
-                *ppResponse = s_pResponse;
-            }
-            else if (s_pResponse) {
-                free(s_pResponse);
-                s_pResponse = NULL;
-            }
-            else {
-                dbg_time("%s message null", funcname);
-                ret = -EINVAL;
-            }
+
+    if (ret == 0) {
+        if (s_pending_response && ppResponse) {
+            *ppResponse = s_pending_response;
+            s_pending_response = NULL;
+        } else if (s_pending_response) {
+            free(s_pending_response);
+            s_pending_response = NULL;
         } else {
-            dbg_time("%s message timeout", funcname);
+            dbg_time("%s message null", funcname);
+            ret = -EINVAL;
         }
+    } else if (ret != 0) {
+        dbg_time("%s message %s", funcname, ret == ETIMEDOUT ? "timeout" : "send failed");
     }
+
+    if (ret != 0)
+        clear_pending_qmi_locked();
 
     pthread_mutex_unlock(&cm_command_mutex);
 
     return ret;
 }
 
-void QmiThreadRecvQMI(PQCQMIMSG pResponse) {
+void QmiThreadRecvQMIWithLength(PQCQMIMSG pResponse, size_t received_len) {
     pthread_mutex_lock(&cm_command_mutex);
     if (pResponse == NULL) {
-        if (s_pRequest) {
-            free(s_pRequest);
-            s_pRequest = NULL;
-            s_pResponse = NULL;
+        int pending_request = (s_pending_request != NULL);
+        clear_pending_qmi_locked();
+        if (pending_request)
             pthread_cond_signal(&cm_command_cond);
-        }
         pthread_mutex_unlock(&cm_command_mutex);
         return;
     }
-    dump_qmi(pResponse, le16_to_cpu(pResponse->QMIHdr.Length) + 1);
-    if (s_pRequest && is_response(s_pRequest, pResponse)) {
-        free(s_pRequest);
-        s_pRequest = NULL;
-        s_pResponse = malloc(le16_to_cpu(pResponse->QMIHdr.Length) + 1);
-        if (s_pResponse != NULL) {
-            memcpy(s_pResponse, pResponse, le16_to_cpu(pResponse->QMIHdr.Length) + 1);
+    if (!qmi_frame_valid(pResponse, received_len)) {
+        pthread_mutex_unlock(&cm_command_mutex);
+        return;
+    }
+    dump_qmi(pResponse, received_len);
+    if (s_pending_request && is_response(s_pending_request, pResponse)) {
+        free(s_pending_request);
+        s_pending_request = NULL;
+        free(s_pending_response);
+        s_pending_response = NULL;
+        s_pending_response = malloc(received_len);
+        if (s_pending_response != NULL) {
+            memcpy(s_pending_response, pResponse, received_len);
         }
         pthread_cond_signal(&cm_command_cond);
     } else if ((pResponse->QMIHdr.QMIType == QMUX_TYPE_CTL)
@@ -732,6 +971,12 @@ void QmiThreadRecvQMI(PQCQMIMSG pResponse) {
             dbg_time("nobody care this qmi msg!!");
     }
     pthread_mutex_unlock(&cm_command_mutex);
+}
+
+void QmiThreadRecvQMI(PQCQMIMSG pResponse)
+{
+    QmiThreadRecvQMIWithLength(pResponse, pResponse == NULL ? 0 :
+        (size_t)le16_to_cpu(pResponse->QMIHdr.Length) + 1);
 }
 
 #ifdef CONFIG_COEX_WWAN_STATE
@@ -1130,7 +1375,7 @@ static int requestGetICCID(void) { //RIL_REQUEST_GET_IMSI
         }
         DeviceICCID[j] = '\0';
 
-        dbg_time("%s DeviceICCID: %s", __func__, DeviceICCID);
+        dbg_time("%s DeviceICCID: [redacted]", __func__);
     }
 
     free(pResponse);
@@ -1164,7 +1409,7 @@ static int requestGetIMSI(void) { //RIL_REQUEST_GET_IMSI
         }
         DeviceIMSI[j] = '\0';
 
-        dbg_time("%s DeviceIMSI: %s", __func__, DeviceIMSI);
+        dbg_time("%s DeviceIMSI: [redacted]", __func__);
     }
 
     free(pResponse);
@@ -2127,7 +2372,13 @@ static int requestGetProfile(PROFILE_T *profile) {
     PQMIWDS_AUTH_PREFERENCE pAuthPref;
     PQMIWDS_IPTYPE pIpType;
     PQMIWDS_PDPCONTEXT pPdpContext;
-    PQMIWDS_PROFILELIST pProfileList;
+    PQMI_TLV_HDR pProfileList;
+    UCHAR profile_indices[QMI_MAX_PROFILE_COUNT] = {0};
+    size_t profile_count;
+    size_t response_available;
+    size_t profile_list_available;
+    size_t i;
+    int profile_create_attempted = 0;
     
     const char *ipStr[] = {"IPV4", "NULL", "IPV6", "IPV4V6"};
 
@@ -2146,44 +2397,64 @@ static int requestGetProfile(PROFILE_T *profile) {
 
 _re_check:
     pRequest = ComposeQMUXMsg(QMUX_TYPE_WDS, QMIWDS_GET_PROFILE_LIST_REQ, WdsGetProfileListReqSend, profile);
-    err = QmiThreadSendQMI(pRequest, &pResponse);s_pResponse = malloc(le16_to_cpu(pResponse->QMIHdr.Length) + 1);
+    err = QmiThreadSendQMI(pRequest, &pResponse);
     qmi_rsp_check_and_return();
     
-    pProfileList = (PQMIWDS_PROFILELIST)GetTLV(&pResponse->MUXMsg.QMUXMsgHdr, 0x01);
-    uint8 profile_indexs[42] = {0};
-    uint8 profile_num = pProfileList->ProfileList[0];
-    uint8 i;
-    if(profile_num >= 1)
-    {
-        uint8 j = 0;
-        uint8 k = 2;
-        for(i=0; i<profile_num; i++)
-        {
-            profile_indexs[j++] = pProfileList->ProfileList[k];
-            if(pProfileList->ProfileList[++k] == 0)
-                k+=2;
-            else
-                k+=2+pProfileList->ProfileList[k];
-        }
+    response_available = qmi_qmux_message_available(pResponse);
+    pProfileList = GetTLVBounded(&pResponse->MUXMsg.QMUXMsgHdr,
+        response_available, 0x01);
+    if (pProfileList == NULL) {
+        free(pResponse);
+        return -EINVAL;
+    }
+    profile_list_available = response_available -
+        ((const UCHAR *)pProfileList -
+            (const UCHAR *)&pResponse->MUXMsg.QMUXMsgHdr);
+    if (DecodeProfileList(pProfileList, profile_list_available,
+            profile_indices, &profile_count) != 0) {
+        free(pResponse);
+        return -EINVAL;
     }
     free(pResponse);
-    
-    for(i=0; i<profile_num; i++)
+
+    if (profile_count == 0) {
+        if (profile_create_attempted)
+            return -ENOENT;
+        profile_create_attempted = 1;
+        pRequest = ComposeQMUXMsg(QMUX_TYPE_WDS, QMIWDS_CREATE_PROFILE_REQ,
+            WdsCreateProfileSettingsReqSend, profile);
+        err = QmiThreadSendQMI(pRequest, &pResponse);
+        qmi_rsp_check_and_return();
+        free(pResponse);
+        goto _re_check;
+    }
+
+    for(i=0; i<profile_count; i++)
     {
-        profile->profile_index = profile_indexs[i];
+        profile->profile_index = profile_indices[i];
         
         pRequest = ComposeQMUXMsg(QMUX_TYPE_WDS, QMIWDS_GET_PROFILE_SETTINGS_REQ, WdsGetProfileSettingsReqSend, profile);
         err = QmiThreadSendQMI(pRequest, &pResponse);
         qmi_rsp_check_and_return();
-        
-        pPdpContext = (PQMIWDS_PDPCONTEXT)GetTLV(&pResponse->MUXMsg.QMUXMsgHdr, 0x25);
+
+        response_available = qmi_qmux_message_available(pResponse);
+        pPdpContext = (PQMIWDS_PDPCONTEXT)GetTLVBounded(
+            &pResponse->MUXMsg.QMUXMsgHdr, response_available, 0x25);
+        if (pPdpContext == NULL ||
+            le16_to_cpu(pPdpContext->TLVLength) < sizeof(pPdpContext->pdp_context)) {
+            free(pResponse);
+            return -EINVAL;
+        }
         if(pPdpContext->pdp_context == profile->pdp)
             break;
         else
             free(pResponse);
 
-        if(i == profile_num-1)
+        if(i == profile_count-1)
         {
+            if (profile_create_attempted)
+                return -ENOENT;
+            profile_create_attempted = 1;
             pRequest = ComposeQMUXMsg(QMUX_TYPE_WDS, QMIWDS_CREATE_PROFILE_REQ, WdsCreateProfileSettingsReqSend, profile);
             err = QmiThreadSendQMI(pRequest, &pResponse);
             qmi_rsp_check_and_return();
@@ -2193,11 +2464,16 @@ _re_check:
     }
     
 
-    pApnName = (PQMIWDS_APNNAME)GetTLV(&pResponse->MUXMsg.QMUXMsgHdr, 0x14);
-    pUserName = (PQMIWDS_USERNAME)GetTLV(&pResponse->MUXMsg.QMUXMsgHdr, 0x1B);
-    pPd = (PQMIWDS_PD)GetTLV(&pResponse->MUXMsg.QMUXMsgHdr, 0x1C);
-    pAuthPref = (PQMIWDS_AUTH_PREFERENCE)GetTLV(&pResponse->MUXMsg.QMUXMsgHdr, 0x1D);
-    pIpType = (PQMIWDS_IPTYPE)GetTLV(&pResponse->MUXMsg.QMUXMsgHdr, 0x11);
+    pApnName = (PQMIWDS_APNNAME)GetTLVBounded(
+        &pResponse->MUXMsg.QMUXMsgHdr, response_available, 0x14);
+    pUserName = (PQMIWDS_USERNAME)GetTLVBounded(
+        &pResponse->MUXMsg.QMUXMsgHdr, response_available, 0x1B);
+    pPd = (PQMIWDS_PD)GetTLVBounded(&pResponse->MUXMsg.QMUXMsgHdr,
+        response_available, 0x1C);
+    pAuthPref = (PQMIWDS_AUTH_PREFERENCE)GetTLVBounded(
+        &pResponse->MUXMsg.QMUXMsgHdr, response_available, 0x1D);
+    pIpType = (PQMIWDS_IPTYPE)GetTLVBounded(
+        &pResponse->MUXMsg.QMUXMsgHdr, response_available, 0x11);
 
     if (pApnName/* && le16_to_cpu(pApnName->TLVLength)*/)
         uchar2char(profile->old_apn, sizeof(profile->old_apn), &pApnName->ApnName, le16_to_cpu(pApnName->TLVLength));
@@ -2205,10 +2481,11 @@ _re_check:
         uchar2char(profile->old_user, sizeof(profile->old_user), &pUserName->UserName, le16_to_cpu(pUserName->TLVLength));
     if (pPd/*  && le16_to_cpu(pPd->TLVLength)*/)
         uchar2char(profile->old_pd, sizeof(profile->old_pd), &pPd->Pd, le16_to_cpu(pPd->TLVLength));
-    if (pAuthPref/*  && le16_to_cpu(pAuthPref->TLVLength)*/) {
+    if (pAuthPref &&
+        le16_to_cpu(pAuthPref->TLVLength) >= sizeof(pAuthPref->AuthPreference)) {
         profile->old_auth = pAuthPref->AuthPreference;
     }
-    if (pIpType) {
+    if (pIpType && le16_to_cpu(pIpType->TLVLength) >= sizeof(pIpType->IPType)) {
         profile->old_iptype = pIpType->IPType;
     }
 
@@ -2340,7 +2617,8 @@ static int requestBaseBandVersion(PROFILE_T *profile) {
 }
 #endif
 
-static USHORT DmsSetOperatingModeReq(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t DmsSetOperatingModeReq(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
+    if (capacity < sizeof(QMIDMS_SET_OPERATING_MODE_REQ_MSG)) return 0;
     pMUXMsg->SetOperatingModeReq.TLVType = 0x01;
     pMUXMsg->SetOperatingModeReq.TLVLength = cpu_to_le16(1);
     pMUXMsg->SetOperatingModeReq.OperatingMode = *((UCHAR *)arg);
@@ -2348,7 +2626,8 @@ static USHORT DmsSetOperatingModeReq(PQMUX_MSG pMUXMsg, void *arg) {
     return sizeof(QMIDMS_SET_OPERATING_MODE_REQ_MSG);
 }
 
-static USHORT UimSetCardSlotReq(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t UimSetCardSlotReq(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
+    if (capacity < sizeof(QMIUIM_SET_CARD_SLOT_REQ_MSG)) return 0;
     pMUXMsg->UIMSetCardSlotReq.TLVType = 0x01;
     pMUXMsg->UIMSetCardSlotReq.TLVLength = cpu_to_le16(1);
     pMUXMsg->UIMSetCardSlotReq.slot = *((UCHAR *)arg);
@@ -2380,7 +2659,8 @@ static int requestRadioPower(int state) {
     return 0;
 }
 
-static USHORT WdaSetLoopBackReq(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t WdaSetLoopBackReq(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
+    if (capacity < sizeof(QMI_WDA_SET_LOOPBACK_CONFIG_REQ_MSG)) return 0;
     (void)arg;
 	pMUXMsg->SetLoopBackReq.loopback_state.TLVType  = 0x01;
 	pMUXMsg->SetLoopBackReq.loopback_state.TLVLength = cpu_to_le16(1);
@@ -2411,8 +2691,11 @@ static int requestSetLoopBackState(UCHAR loopback_state, ULONG replication_facto
 }
 
 #ifdef CONFIG_ENABLE_QOS
-static USHORT QosSetBindMuxDataPort(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t QosSetBindMuxDataPort(PQMUX_MSG pMUXMsg, size_t capacity,
+    void *arg) {
     PROFILE_T *profile = (PROFILE_T *)arg;
+    if (profile == NULL || capacity < sizeof(QMI_QOS_BIND_DATA_PORT_REQ_MSG))
+        return 0;
     pMUXMsg->QosBindDataPortReq.EpIdTlv.TLVType = 0x10;
     pMUXMsg->QosBindDataPortReq.EpIdTlv.TLVLength = cpu_to_le16(8);
     pMUXMsg->QosBindDataPortReq.EpIdTlv.ep_type = cpu_to_le32(profile->rmnet_info.ep_type);
@@ -2424,7 +2707,9 @@ static USHORT QosSetBindMuxDataPort(PQMUX_MSG pMUXMsg, void *arg) {
 }
 
 #ifdef CONFIG_REG_QOS_IND
-static USHORT QosIndRegReq(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t QosIndRegReq(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
+    if (capacity < sizeof(QMI_QOS_INDICATION_REGISTER_REQ_MSG)) return 0;
+    (void)arg;
     pMUXMsg->QosIndRegReq.ReportGlobalQosFlowTlv.TLVType = 0x10;
     pMUXMsg->QosIndRegReq.ReportGlobalQosFlowTlv.TLVLength = cpu_to_le16(1);
     pMUXMsg->QosIndRegReq.ReportGlobalQosFlowTlv.report_global_qos_flows = 1;
@@ -2481,8 +2766,10 @@ UCHAR ql_get_qos_info_data_rate(PQCQMIMSG pResponse, void *max_data_rate)
         return 1;
 }
 
-static USHORT QosGetQosInfoReq(PQMUX_MSG pMUXMsg, void *arg) {
+static size_t QosGetQosInfoReq(PQMUX_MSG pMUXMsg, size_t capacity, void *arg) {
     PROFILE_T *profile = (PROFILE_T *)arg;
+    if (profile == NULL || capacity < sizeof(QMI_QOS_GET_QOS_INFO_REQ_MSG))
+        return 0;
     pMUXMsg->QosGetQosInfoReq.QosIdTlv.TLVType = 0x01;
     pMUXMsg->QosGetQosInfoReq.QosIdTlv.TLVLength = cpu_to_le16(4);
     pMUXMsg->QosGetQosInfoReq.QosIdTlv.qos_id = cpu_to_le32(profile->qos_id);

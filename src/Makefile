@@ -48,8 +48,8 @@ quectel-qrtr-proxy: quectel-qrtr-proxy.c
 
 atc-proxy: quectel-atc-proxy
 
-quectel-atc-proxy: quectel-atc-proxy.c atchannel.c at_tok.c util.c $(QL_CM_HEADERS)
-	$(CC) $(CFLAGS) quectel-atc-proxy.c atchannel.c at_tok.c util.c -o $@ $(LDFLAGS)
+quectel-atc-proxy: quectel-atc-proxy.c atchannel.c at_tok.c util.c proxy_peer.c proxy_queue.c proxy_stream.c $(QL_CM_HEADERS)
+	$(CC) $(CFLAGS) quectel-atc-proxy.c atchannel.c at_tok.c util.c proxy_peer.c proxy_queue.c proxy_stream.c -o $@ $(LDFLAGS)
 
 clean:
 	$(RM) *.o quectel-CM quectel-qmi-proxy quectel-mbim-proxy quectel-atc-proxy quectel-qrtr-proxy

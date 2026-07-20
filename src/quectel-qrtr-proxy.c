@@ -119,6 +119,16 @@ static int verbose_debug = 0;
 static uint32_t node_modem = 3; //IPQ ~ 3, QCM ~ 0
 static uint32_t node_myself = 1;
 
+static void cleanup_qrtr_services(void)
+{
+    while (!qlist_empty(&qrtr_server_list)) {
+        QRTR_SERVICE *service = qnode_to_item(qlist_head(&qrtr_server_list), QRTR_SERVICE, qnode);
+
+        qlist_remove(&service->qnode);
+        free(service);
+    }
+}
+
 static QRTR_SERVICE *find_qrtr_service(uint8_t QMIType)
 {
     struct qlistnode *node;
@@ -345,7 +355,21 @@ static void handle_server_change(struct qrtr_hdr_v1 *hdr) {
         qlist_add_tail(&qrtr_server_list, &s->qnode);
     }
     else if (QRTR_TYPE_DEL_SERVER == hdr->type) {
-        qlist_remove(&s->qnode);
+        struct qlistnode *node;
+
+        qlist_for_each (node, &qrtr_server_list) {
+            QRTR_SERVICE *service = qnode_to_item(node, QRTR_SERVICE, qnode);
+
+            if (service->service == s->service && service->node == s->node && service->port == s->port) {
+                qlist_remove(&service->qnode);
+                free(service);
+                break;
+            }
+        }
+        free(s);
+    }
+    else {
+        free(s);
     }
 }
 
@@ -364,7 +388,11 @@ static int create_local_server(const char *name) {
     memcpy(sockaddr.sun_path + 1, name, strlen(name) );
 
     alen = strlen(name) + offsetof(struct sockaddr_un, sun_path) + 1;
-    SYSCHECK(setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &reuse_addr,sizeof(reuse_addr)));
+    if (setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &reuse_addr, sizeof(reuse_addr)) < 0) {
+        dprintf("setsockopt %s errno: %d (%s)\n", name, errno, strerror(errno));
+        close(sockfd);
+        return -1;
+    }
     if(bind(sockfd, (struct sockaddr *)&sockaddr, alen) < 0) {
         close(sockfd);
         dprintf("bind %s errno: %d (%s)\n", name, errno, strerror(errno));
@@ -380,12 +408,28 @@ static int create_local_server(const char *name) {
 
 static uint8_t alloc_qrtr_client_id(QRTR_PROXY_CONNECTION *qrtr_con, uint8_t QMIType) {
     QRTR_PROXY_CLINET *qrtr_client = (QRTR_PROXY_CLINET *)malloc(sizeof(QRTR_PROXY_CLINET));
+    int client_id;
+    int port_id;
+
+    if (!qrtr_client)
+        return 0;
 
     qlist_init(&qrtr_client->qnode);
     qrtr_client->QMIType = QMIType;
-    qrtr_client->ClientId = alloc_client_id();
+    client_id = alloc_client_id();
+    if (!client_id) {
+        free(qrtr_client);
+        return 0;
+    }
+    qrtr_client->ClientId = client_id;
     qrtr_client->node_id = 1;
-    qrtr_client->port_id = alloc_port_id();
+    port_id = alloc_port_id();
+    if (!port_id) {
+        free_client_id(client_id);
+        free(qrtr_client);
+        return 0;
+    }
+    qrtr_client->port_id = port_id;
     qrtr_client->AccessTime = 0;
 
     dprintf("+++ ClientFd=%d QMIType=%d ClientId=%d, node_id=%d, port_id=%d\n",
@@ -425,23 +469,37 @@ static void release_qrtr_client_id(QRTR_PROXY_CONNECTION *qrtr_con, uint8_t QMIT
 
 static void accept_qrtr_connection(int serverfd) {
     int clientfd = -1;
+    int flags;
     unsigned char addr[128];
     socklen_t alen = sizeof(addr);
     QRTR_PROXY_CONNECTION *qrtr_con;
 
     clientfd = accept(serverfd, (struct sockaddr *)addr, &alen);
-
-    qrtr_con = (QRTR_PROXY_CONNECTION *)malloc(sizeof(QRTR_PROXY_CONNECTION));
-    if (qrtr_con) {
-        qlist_init(&qrtr_con->qnode);
-        qlist_init(&qrtr_con->client_qnode);
-        qrtr_con->ClientFd= clientfd;
-        qrtr_con->AccessTime = 0;
-        dprintf("+++ ClientFd=%d\n", qrtr_con->ClientFd);
-        qlist_add_tail(&qrtr_proxy_connection, &qrtr_con->qnode);
+    if (clientfd < 0) {
+        dprintf("accept failed: %s\n", strerror(errno));
+        return;
     }
 
-    cfmakenoblock(clientfd);
+    qrtr_con = (QRTR_PROXY_CONNECTION *)malloc(sizeof(QRTR_PROXY_CONNECTION));
+    if (!qrtr_con) {
+        close(clientfd);
+        return;
+    }
+
+    flags = fcntl(clientfd, F_GETFL);
+    if (flags < 0 || fcntl(clientfd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        dprintf("fcntl set client(%d) NONBLOCK attribute failed: %s\n", clientfd, strerror(errno));
+        free(qrtr_con);
+        close(clientfd);
+        return;
+    }
+
+    qlist_init(&qrtr_con->qnode);
+    qlist_init(&qrtr_con->client_qnode);
+    qrtr_con->ClientFd= clientfd;
+    qrtr_con->AccessTime = 0;
+    dprintf("+++ ClientFd=%d\n", qrtr_con->ClientFd);
+    qlist_add_tail(&qrtr_proxy_connection, &qrtr_con->qnode);
 }
 
 static void cleanup_qrtr_connection(int clientfd) {
@@ -469,6 +527,15 @@ static void cleanup_qrtr_connection(int clientfd) {
 
     if (!find) {
         dprintf("NOT find on %s(ClientFd=%d)\n", __func__, clientfd);
+    }
+}
+
+static void cleanup_qrtr_connections(void)
+{
+    while (!qlist_empty(&qrtr_proxy_connection)) {
+        QRTR_PROXY_CONNECTION *qrtr_con = qnode_to_item(qlist_head(&qrtr_proxy_connection), QRTR_PROXY_CONNECTION, qnode);
+
+        cleanup_qrtr_connection(qrtr_con->ClientFd);
     }
 }
 
@@ -820,11 +887,7 @@ static void *qrtr_proxy_loop(void *param)
     }
 
 qrtr_proxy_loop_exit:
-    while (!qlist_empty(&qrtr_proxy_connection)) {
-        QRTR_PROXY_CONNECTION *qrtr_con = qnode_to_item(qlist_head(&qrtr_proxy_connection), QRTR_PROXY_CONNECTION, qnode);
-
-        cleanup_qrtr_connection(qrtr_con->ClientFd);
-    }
+    cleanup_qrtr_connections();
     
     dprintf("%s exit, thread_id %p\n", __func__, (void *)pthread_self());
     free(rx_buf);
@@ -894,6 +957,9 @@ int main(int argc, char *argv[]) {
             pthread_cancel(thread_id);
             pthread_join(thread_id, NULL);
         }
+
+        cleanup_qrtr_connections();
+        cleanup_qrtr_services();
 
         close(cdc_wdm_fd);
     }

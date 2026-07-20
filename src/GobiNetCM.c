@@ -151,7 +151,7 @@ static void * GobiNetThread(void *pData) {
          } while ((ret < 0) && (errno == EINTR));
 
 	if (ret == 0 && wait_for_request_quit) {
-    		QmiThreadRecvQMI(NULL); //main thread may pending on QmiThreadSendQMI()
+		QmiThreadRecvQMIWithLength(NULL, 0); //main thread may pending on QmiThreadSendQMI()
 		continue;
 	}
 
@@ -205,6 +205,8 @@ static void * GobiNetThread(void *pData) {
                     dbg_time("%s read=%d errno: %d (%s)",  __func__, (int)nreads, errno, strerror(errno));
                     break;
                 }
+                if ((size_t)nreads < sizeof(QCQMUX_HDR) + sizeof(QCQMUX_MSG_HDR))
+                    continue;
 
                 for (i = 0; i < sizeof(qmiclientId)/sizeof(qmiclientId[0]); i++)
                 {
@@ -219,7 +221,7 @@ static void * GobiNetThread(void *pData) {
                 pResponse->QMIHdr.CtlFlags = 0x00;
                 pResponse->QMIHdr.ClientId = (fd&0xFF) ? fd&0xFF : pResponse->QMIHdr.QMIType;;
 
-                QmiThreadRecvQMI(pResponse);
+                QmiThreadRecvQMIWithLength(pResponse, (size_t)nreads + sizeof(QCQMI_HDR));
             }
         }
     }
@@ -227,7 +229,7 @@ static void * GobiNetThread(void *pData) {
 __GobiNetThread_quit:
     GobiNetDeInit();
     qmidevice_send_event_to_main(RIL_INDICATE_DEVICE_DISCONNECTED);
-    QmiThreadRecvQMI(NULL); //main thread may pending on QmiThreadSendQMI()
+    QmiThreadRecvQMIWithLength(NULL, 0); //main thread may pending on QmiThreadSendQMI()
     dbg_time("%s exit", __func__);
     pthread_exit(NULL);
     return NULL;
@@ -239,4 +241,3 @@ const struct qmi_device_ops gobi_qmidev_ops = {
 	.read = GobiNetThread,
 };
 #endif
-

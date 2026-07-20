@@ -11,6 +11,101 @@
 
 #include "QMIThread.h"
 
+struct ql_qmap_mapping {
+    size_t record_count;
+    int muxid;
+    int adapter_index;
+};
+
+extern int ql_readlink_basename(const char *path, char *name,
+    size_t name_size, ssize_t (*readlink_fn)(const char *, char *, size_t));
+extern int ql_readlink_string(const char *path, char *target,
+    size_t target_size,
+    ssize_t (*readlink_fn)(const char *, char *, size_t));
+
+int ql_qmap_validate_request(int pdp, int muxid, size_t mapping_count)
+{
+    if (mapping_count == 0 || pdp < 1 || (size_t)pdp > mapping_count)
+        return -EINVAL;
+    if (muxid != 0 && (muxid < 0x81 ||
+        (size_t)(muxid - 0x81) >= mapping_count))
+        return -EINVAL;
+    return 0;
+}
+
+static int ql_hex_digit_value(char digit)
+{
+    if (digit >= '0' && digit <= '9')
+        return digit - '0';
+    if (digit >= 'a' && digit <= 'f')
+        return digit - 'a' + 10;
+    if (digit >= 'A' && digit <= 'F')
+        return digit - 'A' + 10;
+    return -1;
+}
+
+int ql_qmap_parse_add_mux(const char *records, size_t length, int pdp,
+    int requested_muxid, struct ql_qmap_mapping *mapping)
+{
+    struct ql_qmap_mapping parsed;
+    size_t record_count;
+    size_t record_index;
+    size_t selected_index;
+
+    if (!records || !mapping || length == 0 || length % 5 != 0)
+        return -EINVAL;
+
+    record_count = length / 5;
+    if (ql_qmap_validate_request(pdp, requested_muxid, record_count) < 0)
+        return -EINVAL;
+
+    for (record_index = 0; record_index < record_count; record_index++) {
+        const char *record = records + record_index * 5;
+
+        if (record[0] != '0' || record[1] != 'x' || record[4] != '\n' ||
+            ql_hex_digit_value(record[2]) < 0 ||
+            ql_hex_digit_value(record[3]) < 0)
+            return -EINVAL;
+    }
+
+    selected_index = requested_muxid ?
+        (size_t)(requested_muxid - 0x81) : (size_t)(pdp - 1);
+    parsed.record_count = record_count;
+    parsed.muxid = ql_hex_digit_value(records[selected_index * 5 + 2]) * 16 +
+        ql_hex_digit_value(records[selected_index * 5 + 3]);
+    if (parsed.muxid < 0x81)
+        return -EINVAL;
+    parsed.adapter_index = requested_muxid ? parsed.muxid - 0x81 :
+        (int)selected_index;
+    if (record_count == 1)
+        parsed.adapter_index = 0;
+
+    *mapping = parsed;
+    return 0;
+}
+
+int ql_qmap_apply_add_mux(PROFILE_T *profile, const char *records,
+    size_t length)
+{
+    struct ql_qmap_mapping mapping;
+    char adapter[sizeof(profile->qmapnet_adapter)];
+    int result;
+
+    if (!profile)
+        return -EINVAL;
+    result = ql_qmap_parse_add_mux(records, length, profile->pdp,
+        profile->muxid, &mapping);
+    if (result < 0)
+        return result;
+
+    snprintf(adapter, sizeof(adapter), "qmimux%d", mapping.adapter_index);
+    profile->qmap_mode = (int)mapping.record_count;
+    profile->muxid = mapping.muxid;
+    snprintf(profile->qmapnet_adapter, sizeof(profile->qmapnet_adapter),
+        "%s", adapter);
+    return 0;
+}
+
 static size_t ql_fread(const char *filename, void *buf, size_t size) {
     FILE *fp = fopen(filename , "r");
     size_t n = 0;
@@ -161,6 +256,7 @@ static void ql_set_driver_bridge_mode(PROFILE_T *profile) {
 static int ql_create_or_detect_rmnet_data(PROFILE_T *profile) {
     char tmp[128];
     int muxid = 0,  qmap_version = 0;
+    int result;
 
     if (access("/sys/module/rmnet_data", F_OK) != 0 /* spf11.x */
         && access("/sys/module/rmnet_core", F_OK) != 0 /* spf12.x */) {
@@ -176,8 +272,11 @@ static int ql_create_or_detect_rmnet_data(PROFILE_T *profile) {
             ul_agg_cnt = 11;
             ul_agg_size = 4096; //sdx modem may only support 4096
         }
-        rtrmnet_ctl_new_vnd(profile->usbnet_adapter, profile->qmapnet_adapter,
-              profile->muxid, profile->qmap_version, ul_agg_cnt, ul_agg_size);
+        result = rtrmnet_ctl_new_vnd(profile->usbnet_adapter,
+            profile->qmapnet_adapter, profile->muxid, profile->qmap_version,
+            ul_agg_cnt, ul_agg_size);
+        if (result != 0)
+            return result < 0 ? result : -result;
     }
 
     if (access(tmp, F_OK) && errno == ENOENT) {
@@ -185,7 +284,10 @@ static int ql_create_or_detect_rmnet_data(PROFILE_T *profile) {
          return -1;
     }
 
-    rtrmnet_ctl_get_vnd(profile->qmapnet_adapter, &muxid, &qmap_version);
+    result = rtrmnet_ctl_get_vnd(profile->qmapnet_adapter, &muxid,
+        &qmap_version);
+    if (result != 0)
+        return result < 0 ? result : -result;
     if (qmap_version != profile->qmap_version || muxid != profile->muxid) {
          dbg_time("wrong qmap_version: %d - %d, muxid: %d - %d",
               qmap_version, profile->qmap_version, muxid, profile->muxid);
@@ -204,23 +306,48 @@ static int ql_qmi_qmap_mode_detect(PROFILE_T *profile) {
         char linkname[255 * 2];
     } *pl;
 
+    if (ql_qmap_validate_request(profile->pdp, profile->muxid,
+        sizeof(profile->rmnet_info.mux_id) /
+        sizeof(profile->rmnet_info.mux_id[0])) < 0)
+        return -EINVAL;
+
     pl = (typeof(pl)) malloc(sizeof(*pl));
+    if (pl == NULL)
+        return -ENOMEM;
 
     snprintf(pl->linkname, sizeof(pl->linkname), "/sys/class/net/%s/device/driver", profile->usbnet_adapter);
-    n = readlink(pl->linkname, pl->filename, sizeof(pl->filename));
-    pl->filename[n] = '\0';
-    while (pl->filename[n] != '/')
-        n--;
-    strncpy(profile->driver_name, &pl->filename[n+1], sizeof(profile->driver_name) - 1);
+    n = ql_readlink_basename(pl->linkname, profile->driver_name,
+        sizeof(profile->driver_name), readlink);
+    if (n < 0) {
+        free(pl);
+        return n;
+    }
 
-    ql_get_driver_rmnet_info(profile, &profile->rmnet_info);
-    if (profile->rmnet_info.size) {
-        profile->qmap_mode = profile->rmnet_info.qmap_mode;
-        if (profile->qmap_mode) {
-            int offset_id = (profile->muxid == 0)? profile->pdp - 1 : profile->muxid - 0x81;
+     ql_get_driver_rmnet_info(profile, &profile->rmnet_info);
+     if (profile->rmnet_info.size) {
+         if (profile->rmnet_info.qmap_mode) {
+            size_t rmnet_info_count = sizeof(profile->rmnet_info.mux_id) /
+                sizeof(profile->rmnet_info.mux_id[0]);
+            int offset_id;
 
-            if (profile->qmap_mode == 1)
+            if (ql_qmap_validate_request(profile->pdp, profile->muxid,
+                rmnet_info_count) < 0) {
+                free(pl);
+                return -EINVAL;
+            }
+            if (profile->muxid == 0) {
+                offset_id = profile->pdp - 1;
+            } else {
+                offset_id = profile->muxid - 0x81;
+            }
+
+            if (profile->rmnet_info.qmap_mode == 1)
                 offset_id = 0;
+            if ((size_t)offset_id >= rmnet_info_count) {
+                free(pl);
+                return -EINVAL;
+            }
+            profile->qmap_mode = profile->rmnet_info.qmap_mode;
             profile->muxid = profile->rmnet_info.mux_id[offset_id];
             strncpy(profile->qmapnet_adapter, profile->rmnet_info.ifname[offset_id], sizeof(profile->qmapnet_adapter) - 1);
             profile->qmap_size = profile->rmnet_info.rx_urb_size;
@@ -231,7 +358,11 @@ static int ql_qmi_qmap_mode_detect(PROFILE_T *profile) {
         if (!strcmp(profile->qmapnet_adapter, "use_rmnet_data")) {
             snprintf(profile->qmapnet_adapter, sizeof(profile->qmapnet_adapter), "%.16s_%d",
                             profile->usbnet_adapter, profile->pdp);
-             ql_create_or_detect_rmnet_data(profile);
+             n = ql_create_or_detect_rmnet_data(profile);
+             if (n != 0) {
+                 free(pl);
+                 return n;
+             }
         }
 #endif
 
@@ -328,20 +459,9 @@ static int ql_qmi_qmap_mode_detect(PROFILE_T *profile) {
                 rtnl_unlock();
             */
             #endif
-            profile->qmap_mode = n/5; //0x11\n0x22\n0x33\n
-            if (profile->qmap_mode > 1) {
-                //PDN-X map to qmimux-X
-                if(!profile->muxid) {
-                    profile->muxid = (buf[5*(profile->pdp - 1) + 2] - '0')*16 + (buf[5*(profile->pdp - 1) + 3] - '0');
-                    snprintf(profile->qmapnet_adapter, sizeof(profile->qmapnet_adapter), "qmimux%d", profile->pdp - 1);
-                } else {
-                    profile->muxid = (buf[5*(profile->muxid - 0x81) + 2] - '0')*16 + (buf[5*(profile->muxid - 0x81) + 3] - '0');
-                    snprintf(profile->qmapnet_adapter, sizeof(profile->qmapnet_adapter), "qmimux%d", profile->muxid - 0x81);
-                }
-            } else if (profile->qmap_mode == 1) {
-                profile->muxid = (buf[5*0 + 2] - '0')*16 + (buf[5*0 + 3] - '0');
-                snprintf(profile->qmapnet_adapter, sizeof(profile->qmapnet_adapter),
-                    "qmimux%d", 0);
+            if (ql_qmap_apply_add_mux(profile, buf, (size_t)n) < 0) {
+                free(pl);
+                return -EINVAL;
             }
         }
     } 
@@ -391,14 +511,29 @@ static int ql_mbim_usb_vlan_mode_detect(PROFILE_T *profile) {
 }
 
 static int ql_mbim_mhi_qmap_mode_detect(PROFILE_T *profile) {
-    ql_get_driver_rmnet_info(profile, &profile->rmnet_info);
-    if (profile->rmnet_info.size) {
-        profile->qmap_mode = profile->rmnet_info.qmap_mode;
-        if (profile->qmap_mode) {
-            int offset_id = profile->pdp - 1;
+    if (ql_qmap_validate_request(profile->pdp, 0,
+        sizeof(profile->rmnet_info.ifname) /
+        sizeof(profile->rmnet_info.ifname[0])) < 0)
+        return -EINVAL;
 
-            if (profile->qmap_mode == 1)
+     ql_get_driver_rmnet_info(profile, &profile->rmnet_info);
+     if (profile->rmnet_info.size) {
+         if (profile->rmnet_info.qmap_mode) {
+            size_t rmnet_info_count = sizeof(profile->rmnet_info.ifname) /
+                sizeof(profile->rmnet_info.ifname[0]);
+            int offset_id;
+
+            if (profile->pdp < 1 || (size_t)profile->pdp > rmnet_info_count) {
+                return -EINVAL;
+            }
+            offset_id = profile->pdp - 1;
+
+            if (profile->rmnet_info.qmap_mode == 1)
                 offset_id = 0;
+            if ((size_t)offset_id >= rmnet_info_count) {
+                return -EINVAL;
+            }
+            profile->qmap_mode = profile->rmnet_info.qmap_mode;
             profile->muxid = profile->pdp;
             strcpy(profile->qmapnet_adapter, profile->rmnet_info.ifname[offset_id]);
             profile->qmap_size = profile->rmnet_info.rx_urb_size;
@@ -437,11 +572,11 @@ int ql_qmap_mode_detect(PROFILE_T *profile) {
                 int n;
 
                 snprintf(linkname, sizeof(linkname), "/sys/class/net/%s/device", profile->usbnet_adapter);
-                n = readlink(linkname, filename, sizeof(filename));
-                if (n > 0) {
+                n = ql_readlink_string(linkname, filename, sizeof(filename),
+                    readlink);
+                if (n == 0) {
                     //../../../0308_00.01.00_IP_HW0
-                    filename[n] = '\0';
-                    if (strstr(filename, "_IP_HW0") && strstr(filename+n, "0303_")) //EG18
+                    if (strstr(filename, "_IP_HW0") && strstr(filename, "0303_")) //EG18
                         profile->qmap_version = WDA_DL_DATA_AGG_QMAP_ENABLED;
                 }
         }

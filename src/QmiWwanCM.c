@@ -27,12 +27,15 @@ static UCHAR GetQCTLTransactionId(void) {
     return TransactionId;
 }
 
-typedef USHORT (*CUSTOMQCTL)(PQMICTL_MSG pCTLMsg, void *arg);
+typedef size_t (*CUSTOMQCTL)(PQMICTL_MSG pCTLMsg, size_t capacity, void *arg);
 
 static PQCQMIMSG ComposeQCTLMsg(USHORT QMICTLType, CUSTOMQCTL customQctlMsgFunction, void *arg) {
-    UCHAR QMIBuf[WDM_DEFAULT_BUFSIZE];
-    PQCQMIMSG pRequest = (PQCQMIMSG)QMIBuf;
-    int Length;
+    QCQMIMSG scratch;
+    PQCQMIMSG pRequest = &scratch;
+    size_t callback_length;
+    size_t length;
+
+    memset(&scratch, 0, sizeof(scratch));
 
     pRequest->QMIHdr.IFType   = USB_CTL_MSG_TYPE_QMI;
     pRequest->QMIHdr.CtlFlags = 0x00;
@@ -42,26 +45,34 @@ static PQCQMIMSG ComposeQCTLMsg(USHORT QMICTLType, CUSTOMQCTL customQctlMsgFunct
     pRequest->CTLMsg.QMICTLMsgHdr.CtlFlags = QMICTL_FLAG_REQUEST;
     pRequest->CTLMsg.QMICTLMsgHdr.TransactionId = GetQCTLTransactionId();
     pRequest->CTLMsg.QMICTLMsgHdr.QMICTLType = cpu_to_le16(QMICTLType);
-    if (customQctlMsgFunction)
-        pRequest->CTLMsg.QMICTLMsgHdr.Length = cpu_to_le16(customQctlMsgFunction(&pRequest->CTLMsg, arg) - sizeof(QCQMICTL_MSG_HDR));
-    else
-        pRequest->CTLMsg.QMICTLMsgHdr.Length = cpu_to_le16(0x0000);
+    if (customQctlMsgFunction) {
+        callback_length = customQctlMsgFunction(&pRequest->CTLMsg,
+            WDM_DEFAULT_BUFSIZE - sizeof(QCQMI_HDR), arg);
+        if (callback_length < sizeof(QCQMICTL_MSG_HDR) ||
+            callback_length > WDM_DEFAULT_BUFSIZE - sizeof(QCQMI_HDR))
+            return NULL;
+    } else {
+        callback_length = sizeof(QCQMICTL_MSG_HDR);
+    }
+    pRequest->CTLMsg.QMICTLMsgHdr.Length = cpu_to_le16(
+        callback_length - sizeof(QCQMICTL_MSG_HDR));
 
     pRequest->QMIHdr.Length = cpu_to_le16(le16_to_cpu(pRequest->CTLMsg.QMICTLMsgHdr.Length) + sizeof(QCQMICTL_MSG_HDR) + sizeof(QCQMI_HDR) - 1);
-    Length = le16_to_cpu(pRequest->QMIHdr.Length) + 1;
+    length = le16_to_cpu(pRequest->QMIHdr.Length) + 1;
 
-    pRequest = (PQCQMIMSG)malloc(Length);
+    pRequest = (PQCQMIMSG)malloc(length);
     if (pRequest == NULL) {
         dbg_time("%s fail to malloc", __func__);
     } else {
-        memcpy(pRequest, QMIBuf, Length);
+        memcpy(pRequest, &scratch, length);
     }
 
     return pRequest;
 }
 
-static USHORT CtlGetVersionReq(PQMICTL_MSG QCTLMsg, void *arg)
+static size_t CtlGetVersionReq(PQMICTL_MSG QCTLMsg, size_t capacity, void *arg)
 {
+    if (capacity < sizeof(QMICTL_GET_VERSION_REQ_MSG)) return 0;
     (void)arg;
     QCTLMsg->GetVersionReq.TLVType = QCTLV_TYPE_REQUIRED_PARAMETER;
     QCTLMsg->GetVersionReq.TLVLength = cpu_to_le16(0x0001);
@@ -69,14 +80,16 @@ static USHORT CtlGetVersionReq(PQMICTL_MSG QCTLMsg, void *arg)
     return sizeof(QMICTL_GET_VERSION_REQ_MSG);
 }
 
-static USHORT CtlGetClientIdReq(PQMICTL_MSG QCTLMsg, void *arg) {
+static size_t CtlGetClientIdReq(PQMICTL_MSG QCTLMsg, size_t capacity, void *arg) {
+   if (capacity < sizeof(QMICTL_GET_CLIENT_ID_REQ_MSG)) return 0;
    QCTLMsg->GetClientIdReq.TLVType       = QCTLV_TYPE_REQUIRED_PARAMETER;
    QCTLMsg->GetClientIdReq.TLVLength     = cpu_to_le16(0x0001);
    QCTLMsg->GetClientIdReq.QMIType     = ((UCHAR *)arg)[0];
    return sizeof(QMICTL_GET_CLIENT_ID_REQ_MSG);
 }
 
-static USHORT CtlReleaseClientIdReq(PQMICTL_MSG QCTLMsg, void *arg) {
+static size_t CtlReleaseClientIdReq(PQMICTL_MSG QCTLMsg, size_t capacity, void *arg) {
+   if (capacity < sizeof(QMICTL_RELEASE_CLIENT_ID_REQ_MSG)) return 0;
    QCTLMsg->ReleaseClientIdReq.TLVType       = QCTLV_TYPE_REQUIRED_PARAMETER;
    QCTLMsg->ReleaseClientIdReq.TLVLength     = cpu_to_le16(0x0002);
    QCTLMsg->ReleaseClientIdReq.QMIType     = ((UCHAR *)arg)[0];
@@ -84,16 +97,23 @@ static USHORT CtlReleaseClientIdReq(PQMICTL_MSG QCTLMsg, void *arg) {
    return sizeof(QMICTL_RELEASE_CLIENT_ID_REQ_MSG);
 }
 
-static USHORT CtlLibQmiProxyOpenReq(PQMICTL_MSG QCTLMsg, void *arg)
+static size_t CtlLibQmiProxyOpenReq(PQMICTL_MSG QCTLMsg, size_t capacity, void *arg)
 {
-    (void)arg;
     const char *device_path = (const char *)(arg);
+    size_t path_length;
+
+    if (device_path == NULL)
+        return 0;
+    path_length = strlen(device_path);
+    if (path_length > UINT16_MAX ||
+        sizeof(QMICTL_LIBQMI_PROXY_OPEN_MSG) + path_length > capacity)
+        return 0;
     QCTLMsg->LibQmiProxyOpenReq.TLVType = 0x01;
-    QCTLMsg->LibQmiProxyOpenReq.TLVLength = cpu_to_le16(strlen(device_path));
+    QCTLMsg->LibQmiProxyOpenReq.TLVLength = cpu_to_le16(path_length);
     //strcpy(QCTLMsg->LibQmiProxyOpenReq.device_path, device_path);
     //__builtin___strcpy_chk
-    memcpy(QCTLMsg->LibQmiProxyOpenReq.device_path, device_path, strlen(device_path));
-    return sizeof(QMICTL_LIBQMI_PROXY_OPEN_MSG) + (strlen(device_path));
+    memcpy(QCTLMsg->LibQmiProxyOpenReq.device_path, device_path, path_length);
+    return sizeof(QMICTL_LIBQMI_PROXY_OPEN_MSG) + path_length;
 }
 
 static int libqmi_proxy_open(const char *cdc_wdm) {
@@ -157,13 +177,14 @@ static int QmiWwanSendQMI(PQCQMIMSG pRequest) {
 }
 
 static UCHAR QmiWwanGetClientID(UCHAR QMIType) {
-    PQCQMIMSG pResponse;
+    PQCQMIMSG pResponse = NULL;
+    UCHAR result = 0;
 
     QmiThreadSendQMI(ComposeQCTLMsg(QMICTL_GET_CLIENT_ID_REQ, CtlGetClientIdReq, &QMIType), &pResponse);
 
     if (pResponse) {
-        USHORT QMUXResult = cpu_to_le16(pResponse->CTLMsg.QMICTLMsgHdrRsp.QMUXResult);       // QMI_RESULT_SUCCESS
-        USHORT QMUXError = cpu_to_le16(pResponse->CTLMsg.QMICTLMsgHdrRsp.QMUXError);        // QMI_ERR_INVALID_ARG
+        USHORT QMUXResult = le16_to_cpu(pResponse->CTLMsg.QMICTLMsgHdrRsp.QMUXResult);       // QMI_RESULT_SUCCESS
+        USHORT QMUXError = le16_to_cpu(pResponse->CTLMsg.QMICTLMsgHdrRsp.QMUXError);        // QMI_ERR_INVALID_ARG
         //UCHAR QMIType = pResponse->CTLMsg.GetClientIdRsp.QMIType;
         UCHAR ClientId = pResponse->CTLMsg.GetClientIdRsp.ClientId;
 
@@ -181,10 +202,11 @@ static UCHAR QmiWwanGetClientID(UCHAR QMIType) {
                 break;
                 default: break;
             }
-            return ClientId;
+            result = ClientId;
         }
+        free(pResponse);
     }
-    return 0;
+    return result;
 }
 
 static int QmiWwanReleaseClientID(QMI_SERVICE_TYPE QMIType, UCHAR ClientId) {
@@ -355,7 +377,7 @@ static void * QmiWwanThread(void *pData) {
          } while ((ret < 0) && (errno == EINTR));
 
 	if (ret == 0 && wait_for_request_quit) {
-            QmiThreadRecvQMI(NULL);
+            QmiThreadRecvQMIWithLength(NULL, 0);
             continue;
 	}
 
@@ -417,12 +439,13 @@ static void * QmiWwanThread(void *pData) {
                 if((profile->qmap_mode == 0 || profile->qmap_mode == 1) && QmiWwanMergeQmiRsp(cm_recv_buf, &nreads))
                     continue;             
 #endif
-                if (nreads != (le16_to_cpu(pResponse->QMIHdr.Length) + 1)) {
+                if ((size_t)nreads < sizeof(QCQMI_HDR) ||
+                    nreads != (le16_to_cpu(pResponse->QMIHdr.Length) + 1)) {
                     dbg_time("%s nreads=%d,  pQCQMI->QMIHdr.Length = %d",  __func__, (int)nreads, le16_to_cpu(pResponse->QMIHdr.Length));
                     continue;
                 }
 
-                QmiThreadRecvQMI(pResponse);
+                QmiThreadRecvQMIWithLength(pResponse, (size_t)nreads);
             }
         }
     }
@@ -430,7 +453,7 @@ static void * QmiWwanThread(void *pData) {
 __QmiWwanThread_quit:
     if (cdc_wdm_fd != -1) { close(cdc_wdm_fd); cdc_wdm_fd = -1; }
     qmidevice_send_event_to_main(RIL_INDICATE_DEVICE_DISCONNECTED);
-    QmiThreadRecvQMI(NULL); //main thread may pending on QmiThreadSendQMI()
+    QmiThreadRecvQMIWithLength(NULL, 0); //main thread may pending on QmiThreadSendQMI()
     dbg_time("%s exit", __func__);
     pthread_exit(NULL);
     return NULL;
@@ -451,4 +474,3 @@ uint8_t qmi_over_mbim_release_client_id(uint8_t QMIType, uint8_t ClientId) {
     return QmiWwanReleaseClientID(QMIType, ClientId);
 }
 #endif
-

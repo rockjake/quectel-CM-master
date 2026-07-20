@@ -19,8 +19,13 @@
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdarg.h>
+
+_Static_assert(sizeof(int) == sizeof(uint32_t), "hex output requires 32-bit int");
 
 /**
  * Starts tokenizing an AT response string
@@ -94,9 +99,10 @@ static char * nextTok(char **p_cur)
  * returns 0 on success and -1 on fail
  * updates *p_cur
  * "base" is the same as the base param in strtol
+ * "is_unsigned" selects unsigned parsing
  */
 
-static int at_tok_nextint_base(char **p_cur, int *p_out, int base, int  uns)
+static int at_tok_nextint_base(char **p_cur, int *p_out, int base, int is_unsigned)
 {
     char *ret;
 
@@ -109,18 +115,35 @@ static int at_tok_nextint_base(char **p_cur, int *p_out, int base, int  uns)
     if (ret == NULL) {
         return -1;
     } else {
-        long l;
         char *end;
 
-        if (uns)
-            l = strtoul(ret, &end, base);
-        else
-            l = strtol(ret, &end, base);
+        errno = 0;
+        if (is_unsigned) {
+            char *unsigned_number = ret;
+            uint32_t unsigned_bits;
+            unsigned long unsigned_value;
 
-        *p_out = (int)l;
+            while (isspace((unsigned char)*unsigned_number))
+                unsigned_number++;
+            if (*unsigned_number == '+' || *unsigned_number == '-')
+                return -1;
 
-        if (end == ret) {
-            return -1;
+            unsigned_value = strtoul(unsigned_number, &end, base);
+
+            while (isspace((unsigned char)*end))
+                end++;
+            if (end == unsigned_number || *end != '\0' || errno == ERANGE || unsigned_value > UINT32_MAX)
+                return -1;
+            unsigned_bits = (uint32_t)unsigned_value;
+            memcpy(p_out, &unsigned_bits, sizeof(unsigned_bits));
+        } else {
+            long value = strtol(ret, &end, base);
+
+            while (isspace((unsigned char)*end))
+                end++;
+            if (end == ret || *end != '\0' || errno == ERANGE || value < INT_MIN || value > INT_MAX)
+                return -1;
+            *p_out = (int)value;
         }
     }
 
@@ -207,6 +230,7 @@ int at_tok_count(const char *in_line)
 //fmt: d ~ int, x ~ hexint, b ~ bool, s ~ str
 int at_tok_scanf(const char *in_line, const char *fmt, ...)
 {
+    size_t line_len;
     int n = 0;
     int err;
     va_list ap;
@@ -219,7 +243,10 @@ int at_tok_scanf(const char *in_line, const char *fmt, ...)
     if (!in_line)
         return 0;
 
-    strncpy(s_line, in_line, sizeof(s_line) - 1);
+    line_len = strlen(in_line);
+    if (line_len >= sizeof(s_line))
+        return 0;
+    memcpy(s_line, in_line, line_len + 1);
 
     va_start(ap, fmt);
 
@@ -275,9 +302,8 @@ int at_tok_scanf(const char *in_line, const char *fmt, ...)
         n++;
     }
 
-    va_end(ap);
-
 error:
+    va_end(ap);
     //free(line);
     return n;
 }

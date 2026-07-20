@@ -629,7 +629,8 @@ static void * qmi_read(void *pData) {
                 pResponse->QMIHdr.CtlFlags = 0x00;
                 pResponse->QMIHdr.ClientId = 0xaa;
 
-                QmiThreadRecvQMI(pResponse);
+                QmiThreadRecvQMIWithLength(pResponse,
+                    (size_t)rc + sizeof(QCQMI_HDR));
             }
         }
     }
@@ -649,4 +650,3 @@ const struct qmi_device_ops qrtr_qmidev_ops = {
 	.send = qmi_send,
 	.read = qmi_read,
 };
-
