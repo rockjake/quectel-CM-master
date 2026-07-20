@@ -18,10 +18,9 @@ struct ql_qmap_mapping {
 };
 
 extern int ql_readlink_basename(const char *path, char *name,
-    size_t name_size, ssize_t (*readlink_fn)(const char *, char *, size_t));
+    size_t name_size);
 extern int ql_readlink_string(const char *path, char *target,
-    size_t target_size,
-    ssize_t (*readlink_fn)(const char *, char *, size_t));
+    size_t target_size);
 
 int ql_qmap_validate_request(int pdp, int muxid, size_t mapping_count)
 {
@@ -317,7 +316,7 @@ static int ql_qmi_qmap_mode_detect(PROFILE_T *profile) {
 
     snprintf(pl->linkname, sizeof(pl->linkname), "/sys/class/net/%s/device/driver", profile->usbnet_adapter);
     n = ql_readlink_basename(pl->linkname, profile->driver_name,
-        sizeof(profile->driver_name), readlink);
+        sizeof(profile->driver_name));
     if (n < 0) {
         free(pl);
         return n;
@@ -326,15 +325,8 @@ static int ql_qmi_qmap_mode_detect(PROFILE_T *profile) {
      ql_get_driver_rmnet_info(profile, &profile->rmnet_info);
      if (profile->rmnet_info.size) {
          if (profile->rmnet_info.qmap_mode) {
-            size_t rmnet_info_count = sizeof(profile->rmnet_info.mux_id) /
-                sizeof(profile->rmnet_info.mux_id[0]);
             int offset_id;
 
-            if (ql_qmap_validate_request(profile->pdp, profile->muxid,
-                rmnet_info_count) < 0) {
-                free(pl);
-                return -EINVAL;
-            }
             if (profile->muxid == 0) {
                 offset_id = profile->pdp - 1;
             } else {
@@ -343,10 +335,6 @@ static int ql_qmi_qmap_mode_detect(PROFILE_T *profile) {
 
             if (profile->rmnet_info.qmap_mode == 1)
                 offset_id = 0;
-            if ((size_t)offset_id >= rmnet_info_count) {
-                free(pl);
-                return -EINVAL;
-            }
             profile->qmap_mode = profile->rmnet_info.qmap_mode;
             profile->muxid = profile->rmnet_info.mux_id[offset_id];
             strncpy(profile->qmapnet_adapter, profile->rmnet_info.ifname[offset_id], sizeof(profile->qmapnet_adapter) - 1);
@@ -572,8 +560,7 @@ int ql_qmap_mode_detect(PROFILE_T *profile) {
                 int n;
 
                 snprintf(linkname, sizeof(linkname), "/sys/class/net/%s/device", profile->usbnet_adapter);
-                n = ql_readlink_string(linkname, filename, sizeof(filename),
-                    readlink);
+                n = ql_readlink_string(linkname, filename, sizeof(filename));
                 if (n == 0) {
                     //../../../0308_00.01.00_IP_HW0
                     if (strstr(filename, "_IP_HW0") && strstr(filename, "0303_")) //EG18

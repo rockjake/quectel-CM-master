@@ -105,8 +105,7 @@ static size_t CtlLibQmiProxyOpenReq(PQMICTL_MSG QCTLMsg, size_t capacity, void *
     if (device_path == NULL)
         return 0;
     path_length = strlen(device_path);
-    if (path_length > UINT16_MAX ||
-        sizeof(QMICTL_LIBQMI_PROXY_OPEN_MSG) + path_length > capacity)
+    if (sizeof(QMICTL_LIBQMI_PROXY_OPEN_MSG) + path_length > capacity)
         return 0;
     QCTLMsg->LibQmiProxyOpenReq.TLVType = 0x01;
     QCTLMsg->LibQmiProxyOpenReq.TLVLength = cpu_to_le16(path_length);

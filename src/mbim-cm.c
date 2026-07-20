@@ -1443,12 +1443,8 @@ static int mbim_subscriber_status_valid(
 {
     const UINT32 fixed_length =
         offsetof(MBIM_SUBSCRIBER_READY_STATUS_T, TelephoneNumbersRefList);
-    const UINT32 element_count = le32toh(info->ElementCount);
-    const UINT32 *reference_list;
-    UINT32 index;
 
-    if (info_length < fixed_length
-            || element_count > (info_length - fixed_length) / (2 * sizeof(UINT32)))
+    if (info_length < fixed_length)
         return 0;
     if ((le32toh(info->SubscriberIdSize) & 1)
             || !mbim_buffer_range_valid(le32toh(info->SubscriberIdOffset),
@@ -1456,36 +1452,6 @@ static int mbim_subscriber_status_valid(
             || (le32toh(info->SimIccIdSize) & 1)
             || !mbim_buffer_range_valid(le32toh(info->SimIccIdOffset),
                 le32toh(info->SimIccIdSize), info_length, fixed_length))
-        return 0;
-
-    reference_list = (const UINT32 *)((const UINT8 *)info + fixed_length);
-    for (index = 0; index < element_count; index++) {
-        UINT32 offset = le32toh(reference_list[index * 2]);
-        UINT32 length = le32toh(reference_list[index * 2 + 1]);
-        if ((length & 1) || !mbim_buffer_range_valid(offset, length,
-                info_length, fixed_length))
-            return 0;
-    }
-    return 1;
-}
-
-static int mbim_registration_state_valid(
-    const MBIM_REGISTRATION_STATE_INFO_T *info, UINT32 info_length)
-{
-    const UINT32 fixed_length =
-        offsetof(MBIM_REGISTRATION_STATE_INFO_T, DataBuffer);
-
-    if (info_length < fixed_length)
-        return 0;
-    if ((le32toh(info->ProviderIdSize) & 1)
-            || !mbim_buffer_range_valid(le32toh(info->ProviderIdOffset),
-                le32toh(info->ProviderIdSize), info_length, fixed_length)
-            || (le32toh(info->ProviderNameSize) & 1)
-            || !mbim_buffer_range_valid(le32toh(info->ProviderNameOffset),
-                le32toh(info->ProviderNameSize), info_length, fixed_length)
-            || (le32toh(info->RoamingTextSize) & 1)
-            || !mbim_buffer_range_valid(le32toh(info->RoamingTextOffset),
-                le32toh(info->RoamingTextSize), info_length, fixed_length))
         return 0;
     return 1;
 }
@@ -1497,9 +1463,7 @@ static int mbim_device_caps_valid(const MBIM_DEVICE_CAPS_INFO_T *info,
 
     if (info_length < fixed_length)
         return 0;
-    if (!mbim_buffer_range_valid(le32toh(info->CustomDataClassOffset),
-            le32toh(info->CustomDataClassSize), info_length, fixed_length)
-            || (le32toh(info->DeviceIdSize) & 1)
+    if ((le32toh(info->DeviceIdSize) & 1)
             || !mbim_buffer_range_valid(le32toh(info->DeviceIdOffset),
                 le32toh(info->DeviceIdSize), info_length, fixed_length)
             || (le32toh(info->FirmwareInfoSize) & 1)
@@ -1569,7 +1533,7 @@ static int mbim_connect_request_valid(const MBIM_COMMAND_MSG_T *command,
 }
 
 static int mbim_cid_payload_valid(const MBIM_MESSAGE_HEADER *message,
-    size_t header_length, UINT32 info_length)
+    UINT32 info_length)
 {
     UINT32 message_type = le32toh(message->MessageType);
     const UUID_T *service_id;
@@ -1605,7 +1569,6 @@ static int mbim_cid_payload_valid(const MBIM_MESSAGE_HEADER *message,
         information = indication->InformationBuffer;
     }
 
-    (void)header_length;
     if (!memcmp(service_id->uuid, str2uuid(UUID_BASIC_CONNECT_EXT), 16)) {
         if (cid == MBIM_CID_MS_VERSION)
             return info_length >= 4;
@@ -1620,36 +1583,25 @@ static int mbim_cid_payload_valid(const MBIM_MESSAGE_HEADER *message,
     case MBIM_CID_RADIO_STATE:
         return info_length >= sizeof(MBIM_RADIO_STATE_INFO_T);
     case MBIM_CID_SUBSCRIBER_READY_STATUS:
-        return info_length >= offsetof(MBIM_SUBSCRIBER_READY_STATUS_T,
-            TelephoneNumbersRefList)
-            && mbim_subscriber_status_valid(
-                (const MBIM_SUBSCRIBER_READY_STATUS_T *)information,
-                info_length);
+        return mbim_subscriber_status_valid(
+            (const MBIM_SUBSCRIBER_READY_STATUS_T *)information,
+            info_length);
     case MBIM_CID_REGISTER_STATE:
         return info_length >= offsetof(MBIM_REGISTRATION_STATE_INFO_T,
-            DataBuffer)
-            && mbim_registration_state_valid(
-                (const MBIM_REGISTRATION_STATE_INFO_T *)information,
-                info_length);
+            DataBuffer);
     case MBIM_CID_PACKET_SERVICE:
         return info_length >= sizeof(MBIM_PACKET_SERVICE_INFO_T);
     case MBIM_CID_SIGNAL_STATE:
         return info_length >= sizeof(MBIM_SIGNAL_STATE_INFO_T);
     case MBIM_CID_DEVICE_SERVICES:
-        return info_length >= offsetof(MBIM_DEVICE_SERVICES_INFO_T,
-            DeviceServicesRefList)
-            && mbim_device_services_valid(
-                (const MBIM_DEVICE_SERVICES_INFO_T *)information,
-                info_length);
+        return mbim_device_services_valid(
+            (const MBIM_DEVICE_SERVICES_INFO_T *)information, info_length);
     case MBIM_CID_DEVICE_CAPS:
-        return info_length >= offsetof(MBIM_DEVICE_CAPS_INFO_T, DataBuffer)
-            && mbim_device_caps_valid(
-                (const MBIM_DEVICE_CAPS_INFO_T *)information, info_length);
+        return mbim_device_caps_valid(
+            (const MBIM_DEVICE_CAPS_INFO_T *)information, info_length);
     case MBIM_CID_IP_CONFIGURATION:
-        return info_length >= sizeof(MBIM_IP_CONFIGURATION_INFO_T)
-            && mbim_ip_config_valid(
-                (const MBIM_IP_CONFIGURATION_INFO_T *)information,
-                info_length);
+        return mbim_ip_config_valid(
+            (const MBIM_IP_CONFIGURATION_INFO_T *)information, info_length);
     default:
         return 1;
     }
@@ -1666,7 +1618,7 @@ static int mbim_message_layout(const MBIM_MESSAGE_HEADER *message, size_t size,
         return 0;
     message_length = le32toh(message->MessageLength);
     message_type = le32toh(message->MessageType);
-    if (message_length != size || message_length > MBIM_MAX_MESSAGE_SIZE)
+    if (message_length != size)
         return 0;
 
     *information_length = 0;
@@ -1755,8 +1707,7 @@ static int mbim_message_valid(const MBIM_MESSAGE_HEADER *message, size_t size)
     if (le32toh(message->MessageType) == MBIM_COMMAND_MSG
             || le32toh(message->MessageType) == MBIM_COMMAND_DONE
             || le32toh(message->MessageType) == MBIM_INDICATE_STATUS_MSG)
-        return mbim_cid_payload_valid(message, header_length,
-            information_length);
+        return mbim_cid_payload_valid(message, information_length);
     return 1;
 }
 
@@ -2017,13 +1968,11 @@ static int mbim_send_command(MBIM_MESSAGE_HEADER *pRequest, MBIM_COMMAND_DONE_T 
 
     pthread_mutex_lock(&mbim_command_mutex);
 
-    if (pRequest) {
-        if (pRequest->TransactionId == (0xFFFFFF + 1)) { //quectel-mbim-proxy need 0xFF000000 to indicat client
-            TransactionId = 1;
-            pRequest->TransactionId = htole32(TransactionId++);
-        }
-        mbim_dump(pRequest, mbim_verbose);
+    if (pRequest->TransactionId == (0xFFFFFF + 1)) { //quectel-mbim-proxy need 0xFF000000 to indicat client
+        TransactionId = 1;
+        pRequest->TransactionId = htole32(TransactionId++);
     }
+    mbim_dump(pRequest, mbim_verbose);
 
     mbim_pRequest = pRequest;
     mbim_pResponse = NULL;

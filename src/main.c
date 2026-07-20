@@ -31,8 +31,7 @@ extern int ql_get_netcard_driver_info(const char*);
 extern int ql_capture_usbmon_log(PROFILE_T *profile, const char *log_path);
 extern void ql_stop_usbmon_log(PROFILE_T *profile);
 extern int ql_readlink_string(const char *path, char *target,
-    size_t target_size,
-    ssize_t (*readlink_fn)(const char *, char *, size_t));
+    size_t target_size);
 //UINT ifc_get_addr(const char *ifname);
 extern int cdc_wdm_fd;
 static int s_link = -1;
@@ -259,8 +258,7 @@ static int is_same_linkfile(const char *dir, const char *file,  void *argv[])
     int linksize;
 
     snprintf(linkname, sizeof(linkname), "%.256s/%s", dir, file);
-    linksize = ql_readlink_string(linkname, filename, sizeof(filename),
-        readlink);
+    linksize = ql_readlink_string(linkname, filename, sizeof(filename));
     if (linksize < 0)
         return 0;
     if (strcmp(filename, qmichannel))
@@ -292,8 +290,7 @@ static int is_brother_process(const char *dir, const char *file, void *argv[])
     }
 
     snprintf(linkname, sizeof(linkname), "%s/%s/exe", dir, file);
-    linksize = ql_readlink_string(linkname, filename, sizeof(filename),
-        readlink);
+    linksize = ql_readlink_string(linkname, filename, sizeof(filename));
     if (linksize < 0)
         return 0;
 
@@ -328,7 +325,7 @@ static int kill_brothers(const char *qmichannel)
     void *argv[2] = {myself, (void *)qmichannel};
 
     filenamesize = ql_readlink_string("/proc/self/exe", myself,
-        sizeof(myself), readlink);
+        sizeof(myself));
     if (filenamesize < 0)
         return 0;
 

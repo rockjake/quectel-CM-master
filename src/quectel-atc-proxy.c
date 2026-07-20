@@ -151,19 +151,20 @@ static void onUnsolicited (const char *s, const char *sms_pdu)
 
     if (s != NULL) {
         s_len = strlen(s);
-        if (s_len > SIZE_MAX - 2)
+        if (s_len > (size_t)INT_MAX - 2)
             return;
         len = s_len + 2;
     }
 
     if (sms_pdu != NULL) {
         sms_pdu_len = strlen(sms_pdu);
-        if (sms_pdu_len > SIZE_MAX - 2 || len > SIZE_MAX - sms_pdu_len - 2)
+        if (len > (size_t)INT_MAX - 2 ||
+            sms_pdu_len > (size_t)INT_MAX - len - 2)
             return;
         len += sms_pdu_len + 2;
     }
 
-    if (len == 0 || len > INT_MAX)
+    if (len == 0)
         return;
 
     buf = malloc(len);

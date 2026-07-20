@@ -21,9 +21,6 @@ enum proxy_queue_status {
     PROXY_QUEUE_STATUS_BLOCKED = 2
 };
 
-typedef ssize_t (*proxy_queue_send_fn)(int fd, const void *data, size_t length,
-    int flags, void *arg);
-
 struct proxy_queue_item;
 
 struct proxy_queue {
@@ -38,8 +35,6 @@ void proxy_queue_destroy(struct proxy_queue *queue);
 int proxy_queue_push(struct proxy_queue *queue, const void *data, size_t length,
     uint64_t enqueued_at);
 int proxy_queue_flush(struct proxy_queue *queue, int fd);
-int proxy_queue_flush_with_send(struct proxy_queue *queue, int fd,
-    proxy_queue_send_fn send_fn, void *arg);
 size_t proxy_queue_expire(struct proxy_queue *queue, uint64_t now,
     uint64_t max_age);
 size_t proxy_queue_bytes(const struct proxy_queue *queue);

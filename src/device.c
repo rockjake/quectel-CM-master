@@ -49,33 +49,14 @@ static int s_usbmon_thread_started;
 static int s_usbmon_fd_valid;
 static PROFILE_T *s_usbmon_profile;
 
-struct ql_usbmon_ops {
-    int (*access_fn)(const char *, int);
-    int (*open_fn)(const char *, int);
-    FILE *(*fopen_fn)(const char *, const char *);
-    size_t (*fread_fn)(void *, size_t, size_t, FILE *);
-    size_t (*fwrite_fn)(const void *, size_t, size_t, FILE *);
-    int (*ferror_fn)(FILE *);
-    int (*fclose_fn)(FILE *);
-    int (*close_fn)(int);
-    int (*poll_fn)(struct pollfd *, nfds_t, int);
-    ssize_t (*read_fn)(int, void *, size_t);
-    int (*thread_create_fn)(pthread_t *, const pthread_attr_t *,
-        void *(*)(void *), void *);
-    int (*thread_join_fn)(pthread_t, void **);
-};
-
-static const struct ql_usbmon_ops *s_usbmon_ops;
-
-int ql_readlink_string(const char *path, char *target, size_t target_size,
-    ssize_t (*readlink_fn)(const char *, char *, size_t))
+int ql_readlink_string(const char *path, char *target, size_t target_size)
 {
     char buffer[PATH_MAX];
     ssize_t length;
 
-    if (!path || !target || target_size == 0 || !readlink_fn)
+    if (!path || !target || target_size == 0)
         return -EINVAL;
-    length = readlink_fn(path, buffer, sizeof(buffer));
+    length = readlink(path, buffer, sizeof(buffer));
     if (length < 0)
         return -errno;
     if (length == 0)
@@ -89,8 +70,7 @@ int ql_readlink_string(const char *path, char *target, size_t target_size,
     return 0;
 }
 
-int ql_readlink_basename(const char *path, char *name, size_t name_size,
-    ssize_t (*readlink_fn)(const char *, char *, size_t))
+int ql_readlink_basename(const char *path, char *name, size_t name_size)
 {
     char target[PATH_MAX];
     const char *basename;
@@ -99,7 +79,7 @@ int ql_readlink_basename(const char *path, char *name, size_t name_size,
 
     if (!name || name_size == 0)
         return -EINVAL;
-    result = ql_readlink_string(path, target, sizeof(target), readlink_fn);
+    result = ql_readlink_string(path, target, sizeof(target));
     if (result < 0)
         return result;
     basename = strrchr(target, '/');
@@ -265,7 +245,7 @@ static void query_usb_interface_info(char *path, struct usb_interface_info *p) {
 
     path[offset] = '\0';
     strcat(path, "/driver");
-    ql_readlink_basename(path, p->driver, sizeof(p->driver), readlink);
+    ql_readlink_basename(path, p->driver, sizeof(p->driver));
 
     path[offset] = '\0';
 }
@@ -773,7 +753,7 @@ static void *catch_log(void *arg)
 
     while (!atomic_load_explicit(&s_usbmon_stop, memory_order_relaxed)) {
         struct pollfd pollfd = {profile->usbmon_fd, POLLIN, 0};
-        int poll_ret = s_usbmon_ops->poll_fn(&pollfd, 1, 500);
+        int poll_ret = poll(&pollfd, 1, 500);
 
         if (poll_ret < 0) {
             if (errno == EINTR)
@@ -785,8 +765,7 @@ static void *catch_log(void *arg)
         if ((pollfd.revents & POLLIN) == 0)
             break;
 
-        nreads = s_usbmon_ops->read_fn(profile->usbmon_fd, tbuff,
-            sizeof(tbuff) - 1);
+        nreads = read(profile->usbmon_fd, tbuff, sizeof(tbuff) - 1);
         if (nreads <= 0) {
             if (nreads == -1 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
                 continue;
@@ -799,20 +778,18 @@ static void *catch_log(void *arg)
             continue;
 
         snprintf(timestamp, sizeof(timestamp), "%s ", get_time());
-        if (s_usbmon_ops->fwrite_fn(timestamp, 1,
-            strnlen(timestamp, sizeof(timestamp)),
-            profile->usbmon_logfile_fp) !=
+        if (fwrite(timestamp, 1, strnlen(timestamp, sizeof(timestamp)),
+                profile->usbmon_logfile_fp) !=
             strnlen(timestamp, sizeof(timestamp)) ||
-            s_usbmon_ops->fwrite_fn(tbuff, 1, (size_t)nreads,
-            profile->usbmon_logfile_fp) != (size_t)nreads)
+            fwrite(tbuff, 1, (size_t)nreads,
+                profile->usbmon_logfile_fp) != (size_t)nreads)
             break;
     }
 
     return NULL;
 }
 
-int ql_capture_usbmon_log_with_ops(PROFILE_T *profile, const char *log_path,
-    const struct ql_usbmon_ops *ops)
+int ql_capture_usbmon_log(PROFILE_T *profile, const char *log_path)
 {
     char usbmon_path[256];
     char copy_buffer[4096];
@@ -820,7 +797,7 @@ int ql_capture_usbmon_log_with_ops(PROFILE_T *profile, const char *log_path,
     FILE *usb_devices_fp = NULL;
     int ret;
 
-    if (!profile || !log_path || !ops)
+    if (!profile || !log_path)
         return -1;
     if (s_usbmon_thread_started || s_usbmon_fd_valid) {
         dbg_time("usbmon logger is already running");
@@ -831,55 +808,53 @@ int ql_capture_usbmon_log_with_ops(PROFILE_T *profile, const char *log_path,
     profile->usbmon_logfile_fp = NULL;
     atomic_store_explicit(&s_usbmon_stop, 0, memory_order_relaxed);
 
-    if (ops->access_fn("/sys/module/usbmon", F_OK)) {
+    if (access("/sys/module/usbmon", F_OK)) {
         dbg_time("usbmon is not load, please execute \"modprobe usbmon\" or \"insmod usbmon.ko\"");
         return -1;
     }
 
-    if (ops->access_fn("/sys/kernel/debug/usb", F_OK)) {
+    if (access("/sys/kernel/debug/usb", F_OK)) {
         dbg_time("debugfs is not mount, please execute \"mount -t debugfs none_debugs /sys/kernel/debug\"");
         return -1;
     }
 
     snprintf(usbmon_path, sizeof(usbmon_path), "/sys/kernel/debug/usb/usbmon/%du", profile->usb_dev.busnum);
-    profile->usbmon_fd = ops->open_fn(usbmon_path, O_RDONLY | O_NONBLOCK);
+    profile->usbmon_fd = open(usbmon_path, O_RDONLY | O_NONBLOCK);
     if (profile->usbmon_fd < 0) {
         dbg_time("open %s error(%d) (%s)", usbmon_path, errno, strerror(errno));
         return -1;
     }
     s_usbmon_fd_valid = 1;
 
-    profile->usbmon_logfile_fp = ops->fopen_fn(log_path, "wb");
+    profile->usbmon_logfile_fp = fopen(log_path, "wb");
     if (!profile->usbmon_logfile_fp) {
         dbg_time("open %s error(%d) (%s)", log_path, errno, strerror(errno));
         goto error;
     }
 
-    usb_devices_fp = ops->fopen_fn("/sys/kernel/debug/usb/devices", "r");
+    usb_devices_fp = fopen("/sys/kernel/debug/usb/devices", "r");
     if (!usb_devices_fp) {
         dbg_time("open /sys/kernel/debug/usb/devices error(%d) (%s)", errno, strerror(errno));
         goto error;
     }
 
-    while ((nread = ops->fread_fn(copy_buffer, 1, sizeof(copy_buffer),
+    while ((nread = fread(copy_buffer, 1, sizeof(copy_buffer),
         usb_devices_fp)) != 0) {
-        if (ops->fwrite_fn(copy_buffer, 1, nread,
-            profile->usbmon_logfile_fp) != nread) {
+        if (fwrite(copy_buffer, 1, nread,
+                profile->usbmon_logfile_fp) != nread) {
             dbg_time("write %s error(%d) (%s)", log_path, errno, strerror(errno));
             goto error;
         }
     }
-    if (ops->ferror_fn(usb_devices_fp)) {
+    if (ferror(usb_devices_fp)) {
         dbg_time("read /sys/kernel/debug/usb/devices error(%d) (%s)", errno, strerror(errno));
         goto error;
     }
-    ops->fclose_fn(usb_devices_fp);
+    fclose(usb_devices_fp);
     usb_devices_fp = NULL;
 
-    s_usbmon_ops = ops;
     s_usbmon_profile = profile;
-    ret = ops->thread_create_fn(&s_usbmon_thread, NULL, catch_log,
-        (void *)profile);
+    ret = pthread_create(&s_usbmon_thread, NULL, catch_log, (void *)profile);
     if (ret != 0) {
         dbg_time("create usbmon log thread error(%d) (%s)", ret, strerror(ret));
         goto error;
@@ -890,34 +865,31 @@ int ql_capture_usbmon_log_with_ops(PROFILE_T *profile, const char *log_path,
 
 error:
     if (usb_devices_fp)
-        ops->fclose_fn(usb_devices_fp);
+        fclose(usb_devices_fp);
     if (profile->usbmon_logfile_fp) {
-        ops->fclose_fn(profile->usbmon_logfile_fp);
+        fclose(profile->usbmon_logfile_fp);
         profile->usbmon_logfile_fp = NULL;
     }
     if (s_usbmon_fd_valid) {
-        ops->close_fn(profile->usbmon_fd);
+        close(profile->usbmon_fd);
         profile->usbmon_fd = -1;
         s_usbmon_fd_valid = 0;
     }
-    s_usbmon_ops = NULL;
     s_usbmon_profile = NULL;
     atomic_store_explicit(&s_usbmon_stop, 0, memory_order_relaxed);
     return -1;
 }
 
-void ql_stop_usbmon_log_with_ops(PROFILE_T *profile,
-    const struct ql_usbmon_ops *ops) {
+void ql_stop_usbmon_log(PROFILE_T *profile) {
     PROFILE_T *active_profile = s_usbmon_profile ? s_usbmon_profile : profile;
-    const struct ql_usbmon_ops *active_ops = s_usbmon_ops ? s_usbmon_ops : ops;
 
-    if (!active_profile || !active_ops)
+    if (!active_profile)
         return;
     if (s_usbmon_thread_started) {
         int ret;
 
         atomic_store_explicit(&s_usbmon_stop, 1, memory_order_relaxed);
-        ret = active_ops->thread_join_fn(s_usbmon_thread, NULL);
+        ret = pthread_join(s_usbmon_thread, NULL);
         if (ret != 0) {
             dbg_time("join usbmon log thread error(%d) (%s)", ret, strerror(ret));
             return;
@@ -926,46 +898,14 @@ void ql_stop_usbmon_log_with_ops(PROFILE_T *profile,
     }
 
     if (s_usbmon_fd_valid) {
-        active_ops->close_fn(active_profile->usbmon_fd);
+        close(active_profile->usbmon_fd);
         active_profile->usbmon_fd = -1;
         s_usbmon_fd_valid = 0;
     }
     if (active_profile->usbmon_logfile_fp) {
-        active_ops->fclose_fn(active_profile->usbmon_logfile_fp);
+        fclose(active_profile->usbmon_logfile_fp);
         active_profile->usbmon_logfile_fp = NULL;
     }
-    s_usbmon_ops = NULL;
     s_usbmon_profile = NULL;
     atomic_store_explicit(&s_usbmon_stop, 0, memory_order_relaxed);
-}
-
-static int usbmon_open(const char *path, int flags)
-{
-    return open(path, flags);
-}
-
-static const struct ql_usbmon_ops default_usbmon_ops = {
-    access,
-    usbmon_open,
-    fopen,
-    fread,
-    fwrite,
-    ferror,
-    fclose,
-    close,
-    poll,
-    read,
-    pthread_create,
-    pthread_join,
-};
-
-int ql_capture_usbmon_log(PROFILE_T *profile, const char *log_path)
-{
-    return ql_capture_usbmon_log_with_ops(profile, log_path,
-        &default_usbmon_ops);
-}
-
-void ql_stop_usbmon_log(PROFILE_T *profile)
-{
-    ql_stop_usbmon_log_with_ops(profile, &default_usbmon_ops);
 }

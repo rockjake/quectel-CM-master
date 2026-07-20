@@ -13,13 +13,6 @@ struct proxy_queue_item {
     uint64_t enqueued_at;
 };
 
-static ssize_t queue_send(int fd, const void *data, size_t length, int flags,
-    void *arg)
-{
-    (void)arg;
-    return send(fd, data, length, flags);
-}
-
 static void queue_item_free(struct proxy_queue_item *item)
 {
     if (item == NULL)
@@ -91,15 +84,14 @@ int proxy_queue_push(struct proxy_queue *queue, const void *data, size_t length,
     return 0;
 }
 
-int proxy_queue_flush_with_send(struct proxy_queue *queue, int fd,
-    proxy_queue_send_fn send_fn, void *arg)
+int proxy_queue_flush(struct proxy_queue *queue, int fd)
 {
-    if (queue == NULL || send_fn == NULL || fd < 0)
+    if (queue == NULL || fd < 0)
         return -PROXY_QUEUE_ERR_INVALID_ARGUMENT;
     while (queue->head != NULL) {
         struct proxy_queue_item *item = queue->head;
-        ssize_t sent = send_fn(fd, item->data + item->offset,
-            item->length - item->offset, MSG_NOSIGNAL | MSG_DONTWAIT, arg);
+        ssize_t sent = send(fd, item->data + item->offset,
+            item->length - item->offset, MSG_NOSIGNAL | MSG_DONTWAIT);
 
         if (sent < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK)
@@ -122,11 +114,6 @@ int proxy_queue_flush_with_send(struct proxy_queue *queue, int fd,
         queue_item_free(item);
     }
     return PROXY_QUEUE_STATUS_DRAINED;
-}
-
-int proxy_queue_flush(struct proxy_queue *queue, int fd)
-{
-    return proxy_queue_flush_with_send(queue, fd, queue_send, NULL);
 }
 
 size_t proxy_queue_expire(struct proxy_queue *queue, uint64_t now,

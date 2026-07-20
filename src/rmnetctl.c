@@ -24,7 +24,6 @@
 #include <asm/types.h>
 #include <linux/rmnet_data.h>
 #include "QMIThread.h"
-#include "rmnet_lifecycle.h"
 
 #undef RMNET_EGRESS_FORMAT_AGGREGATION //QSDK SPF11.4
 #define RMNET_EGRESS_FORMAT_AGGREGATION         (1U << 31)
@@ -44,7 +43,6 @@ enum rmnetctl_error_codes_e {
     RMNETCTL_API_ERR_MESSAGE_RECEIVE = 4,
 
     RMNETCTL_INIT_FIRST_ERR = 5,
-    RMNETCTL_INIT_ERR_PROCESS_ID = RMNETCTL_INIT_FIRST_ERR,
     RMNETCTL_INIT_ERR_NETLINK_FD = 6,
     RMNETCTL_INIT_ERR_BIND = 7,
 
@@ -57,7 +55,13 @@ enum rmnetctl_error_codes_e {
     RMNETCTL_API_ERR_RTA_FAILURE = RMNETCTL_API_THIRD_ERR,
 };
 
-typedef struct rmnet_lifecycle_handle rmnetctl_hndl_t;
+struct rmnetctl_hndl_s {
+    uint32_t transaction_id;
+    int netlink_fd;
+    struct sockaddr_nl src_addr;
+    struct sockaddr_nl dest_addr;
+};
+typedef struct rmnetctl_hndl_s rmnetctl_hndl_t;
 
 #define NLMSG_TAIL(nmsg) \
     ((struct rtattr *) (((char *)(nmsg)) + NLMSG_ALIGN((nmsg)->nlmsg_len)))
@@ -67,9 +71,6 @@ struct nlmsg {
     struct ifinfomsg ifmsg;
     char data[500];
 };
-
-#define KERNEL_PROCESS_ID 0
-#define UNICAST 0
 
 /* IFLA Attributes for the RT RmNet driver */
 enum {
@@ -160,28 +161,49 @@ static int rmnet_get_ack(rmnetctl_hndl_t *hndl, uint16_t *error_code)
     return RMNETCTL_API_FIRST_ERR;
 }
 
-static int rmnet_socket(int domain, int type, int protocol)
-{
-    return socket(domain, type, protocol);
-}
-
-static const struct rmnet_lifecycle_ops default_lifecycle_ops = {
-    malloc,
-    free,
-    getpid,
-    rmnet_socket,
-    bind,
-    close,
-};
-
 static int rtrmnet_ctl_init(rmnetctl_hndl_t **hndl, uint16_t *error_code)
 {
-    return rmnet_lifecycle_init(hndl, error_code, &default_lifecycle_ops);
+    int netlink_fd;
+
+    if (!hndl || !error_code)
+        return RMNETCTL_INVALID_ARG;
+
+    *hndl = calloc(1, sizeof(**hndl));
+    if (!*hndl) {
+        *error_code = RMNETCTL_API_ERR_HNDL_INVALID;
+        return RMNETCTL_LIB_ERR;
+    }
+
+    netlink_fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (netlink_fd < 0) {
+        free(*hndl);
+        *hndl = NULL;
+        *error_code = RMNETCTL_INIT_ERR_NETLINK_FD;
+        return RMNETCTL_LIB_ERR;
+    }
+
+    (*hndl)->netlink_fd = netlink_fd;
+    (*hndl)->src_addr.nl_family = AF_NETLINK;
+    if (bind(netlink_fd, (struct sockaddr *)&(*hndl)->src_addr,
+            sizeof((*hndl)->src_addr)) < 0) {
+        close(netlink_fd);
+        free(*hndl);
+        *hndl = NULL;
+        *error_code = RMNETCTL_INIT_ERR_BIND;
+        return RMNETCTL_LIB_ERR;
+    }
+
+    (*hndl)->dest_addr.nl_family = AF_NETLINK;
+    return RMNETCTL_SUCCESS;
 }
 
 static int rtrmnet_ctl_deinit(rmnetctl_hndl_t *hndl)
 {
-    return rmnet_lifecycle_deinit(hndl, &default_lifecycle_ops);
+    if (!hndl)
+        return RMNETCTL_SUCCESS;
+    close(hndl->netlink_fd);
+    free(hndl);
+    return RMNETCTL_SUCCESS;
 }
 
 static int rtrmnet_ctl_newvnd(rmnetctl_hndl_t *hndl, char *devname, char *vndname,

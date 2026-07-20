@@ -82,8 +82,7 @@ static int qmux_string_size_add(size_t *total, const char *value,
     if (value == NULL)
         return 0;
     length = strlen(value);
-    if (length > UINT16_MAX ||
-        qmux_size_add(total, sizeof(QMI_TLV_HDR), capacity) != 0 ||
+    if (qmux_size_add(total, sizeof(QMI_TLV_HDR), capacity) != 0 ||
         qmux_size_add(total, length, capacity) != 0)
         return -EMSGSIZE;
     return 0;
@@ -203,17 +202,7 @@ static PQCQMIMSG ComposeQMUXMsg(UCHAR QMIType, USHORT Type, CUSTOMQMUX customQmu
         QMUXPayloadLength = 0;
     }
 
-    if (QMUXPayloadLength > SIZE_MAX - sizeof(QCQMUX_MSG_HDR) ||
-        QMUXPayloadLength + sizeof(QCQMUX_MSG_HDR) > SIZE_MAX - sizeof(QCQMUX_HDR) ||
-        QMUXPayloadLength + sizeof(QCQMUX_MSG_HDR) + sizeof(QCQMUX_HDR) > SIZE_MAX - sizeof(QCQMI_HDR) + 1) {
-        dbg_time("%s message length overflow", __func__);
-        return NULL;
-    }
     QMILength = QMUXPayloadLength + sizeof(QCQMUX_MSG_HDR) + sizeof(QCQMUX_HDR) + sizeof(QCQMI_HDR) - 1;
-    if (QMILength > UINT16_MAX || QMILength + 1 > WDM_DEFAULT_BUFSIZE) {
-        dbg_time("%s message length %zu exceeds QMI buffer", __func__, QMILength);
-        return NULL;
-    }
 
     pRequest->MUXMsg.QMUXMsgHdr.Length = cpu_to_le16(QMUXPayloadLength);
     pRequest->QMIHdr.Length = cpu_to_le16(QMILength);
@@ -592,7 +581,7 @@ static size_t DmsUIMVerifyPinReqSend(PQMUX_MSG pMUXMsg, size_t capacity, void *a
     if (arg == NULL)
         return 0;
     pin_length = strlen((const char *)arg);
-    if (pin_length > UINT8_MAX || pin_length > UINT16_MAX - 2 ||
+    if (pin_length > UINT8_MAX ||
         sizeof(QMIDMS_UIM_VERIFY_PIN_REQ_MSG) - 1 + pin_length > capacity)
         return 0;
     pMUXMsg->UIMVerifyPinReq.TLVType = 0x01;
@@ -610,7 +599,7 @@ static size_t UimVerifyPinReqSend(PQMUX_MSG pMUXMsg, size_t capacity, void *arg)
     if (arg == NULL)
         return 0;
     pin_length = strlen((const char *)arg);
-    if (pin_length > UINT8_MAX || pin_length > UINT16_MAX - 2 ||
+    if (pin_length > UINT8_MAX ||
         sizeof(QMIUIM_VERIFY_PIN_REQ_MSG) - 1 + pin_length > capacity)
         return 0;
     pMUXMsg->UIMUIMVerifyPinReq.TLVType = 0x01;
