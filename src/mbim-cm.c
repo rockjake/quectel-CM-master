@@ -2551,21 +2551,21 @@ static int mbim_populate_connect_data(MBIM_SET_CONNECT_T **connect_req_ptr) {
     if (mbim_apn && strlen(mbim_apn) > 0) {
         (*connect_req_ptr)->AccessStringSize = htole32(2*strlen(mbim_apn));
         (*connect_req_ptr)->AccessStringOffset = htole32(offset + sizeof(MBIM_SET_CONNECT_T));
-        offset = char2wchar(mbim_apn, strlen(mbim_apn), &(*connect_req_ptr)->DataBuffer[offset], buflen - offset);
+        offset += char2wchar(mbim_apn, strlen(mbim_apn), &(*connect_req_ptr)->DataBuffer[offset], buflen - offset);
         _align_32(offset);
     }
 
     if (mbim_user && strlen(mbim_user) > 0) {
         (*connect_req_ptr)->UserNameSize = htole32(2*strlen(mbim_user));
         (*connect_req_ptr)->UserNameOffset = htole32(offset + sizeof(MBIM_SET_CONNECT_T));
-        offset = char2wchar(mbim_user, strlen(mbim_user), &(*connect_req_ptr)->DataBuffer[offset], buflen - offset);
+        offset += char2wchar(mbim_user, strlen(mbim_user), &(*connect_req_ptr)->DataBuffer[offset], buflen - offset);
         _align_32(offset);
     }
 
     if (mbim_pd && strlen(mbim_pd) > 0) {
         (*connect_req_ptr)->PasswordSize = htole32(2*strlen(mbim_pd));
         (*connect_req_ptr)->PasswordOffset = htole32(offset + sizeof(MBIM_SET_CONNECT_T));
-        offset = char2wchar(mbim_pd, strlen(mbim_pd), &(*connect_req_ptr)->DataBuffer[offset], buflen - offset);
+        offset += char2wchar(mbim_pd, strlen(mbim_pd), &(*connect_req_ptr)->DataBuffer[offset], buflen - offset);
     }
 
     return buflen;

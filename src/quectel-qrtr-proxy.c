@@ -47,6 +47,7 @@ struct qrtr_hdr_v1 {
 #include "QCQMI.h"
 #include "QCQCTL.h"
 #include "QCQMUX.h"
+#include "proxy_stream.h"
 
 static const char * get_time(void) {
     static char time_buf[128];
@@ -74,6 +75,8 @@ static const char * get_time(void) {
 #define SYSCHECK(c) do{if((c)<0) {dprintf("%s %d error: '%s' (code: %d)\n", __func__, __LINE__, strerror(errno), errno); return -1;}}while(0)
 #define cfmakenoblock(fd) do{fcntl(fd, F_SETFL, fcntl(fd,F_GETFL) | O_NONBLOCK);}while(0)
 #define align_4(_len) (((_len) + 3) & ~3)
+#define QRTR_PROXY_MAX_CLIENTS 30U
+#define QRTR_PROXY_STREAM_CAP 8192U
 
 typedef struct {
     struct qlistnode qnode;
@@ -93,6 +96,7 @@ typedef struct {
 typedef struct {
     struct qlistnode qnode;
     struct qlistnode client_qnode;
+    struct proxy_stream input;
     int ClientFd;
     unsigned AccessTime;
 } QRTR_PROXY_CONNECTION;
@@ -195,6 +199,8 @@ static void dump_qrtr(void *buf, size_t len, char flag)
     int cnt = 0, limit=1024;
     unsigned char *d = (unsigned char *)buf;
     struct qrtr_hdr_v1 *hdr = (struct qrtr_hdr_v1 *)buf;
+    uint32_t type = le32toh(hdr->type);
+    const char *type_name = "unknown";
     const char *ctrl_pkt_strings[] = {
     	[QRTR_TYPE_DATA]	= "data",
     	[QRTR_TYPE_HELLO]	= "hello",
@@ -206,8 +212,12 @@ static void dump_qrtr(void *buf, size_t len, char flag)
     	[QRTR_TYPE_EXIT]	= "exit",
     	[QRTR_TYPE_PING]	= "ping",
     	[QRTR_TYPE_NEW_LOOKUP]	= "new-lookup",
-    	[QRTR_TYPE_DEL_LOOKUP]	= "del-lookup",
+	    [QRTR_TYPE_DEL_LOOKUP]	= "del-lookup",
     };
+
+    if (type < sizeof(ctrl_pkt_strings) / sizeof(ctrl_pkt_strings[0]) &&
+        ctrl_pkt_strings[type] != NULL)
+        type_name = ctrl_pkt_strings[type];
 
     for (i = 0; i < len && i < 64; i++) {
         if (i%4 == 0)
@@ -218,25 +228,38 @@ static void dump_qrtr(void *buf, size_t len, char flag)
 
     dprintf("%c ver=%d, type=%d(%s), %x,%x -> %x,%x, confirm_rx=%d, size=%u\n",
         flag,
-        le32toh(hdr->version), le32toh(hdr->type), ctrl_pkt_strings[le32toh(hdr->type)],
+        le32toh(hdr->version), type, type_name,
         le32toh(hdr->src_node_id), le32toh(hdr->src_port_id), le32toh(hdr->dst_node_id), le32toh(hdr->dst_port_id),
         le32toh(hdr->confirm_rx), le32toh(hdr->size));
 }
 
 static int send_qmi_to_client(PQCQMIMSG pQMI, int fd) {
     struct pollfd pollfds[]= {{fd, POLLOUT, 0}};
-    ssize_t ret = 0;
-    ssize_t size = le16toh(pQMI->QMIHdr.Length) + 1;
+    size_t sent = 0;
+    size_t size = le16toh(pQMI->QMIHdr.Length) + 1;
 
-    do {
-        ret = poll(pollfds, sizeof(pollfds)/sizeof(pollfds[0]), 5000);
-    } while (ret == -1 && errno == EINTR && qrtr_proxy_quit == 0);
+    while (sent < size && qrtr_proxy_quit == 0) {
+        ssize_t ret;
 
-    if (pollfds[0].revents & POLLOUT) {
-        ret = write(fd, pQMI, size);
+        pollfds[0].revents = 0;
+        do {
+            ret = poll(pollfds, sizeof(pollfds)/sizeof(pollfds[0]), 5000);
+        } while (ret == -1 && errno == EINTR && qrtr_proxy_quit == 0);
+        if (ret <= 0 || (pollfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)))
+            return -1;
+        if (!(pollfds[0].revents & POLLOUT))
+            continue;
+        ret = write(fd, (unsigned char *)pQMI + sent, size - sent);
+        if (ret > 0) {
+            sent += (size_t)ret;
+            continue;
+        }
+        if (ret < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
+        return -1;
     }
 
-    return ret == size ? 0 : -1;
+    return sent == size ? 0 : -1;
 }
 
 static int send_qrtr_to_dev(struct qrtr_hdr_v1 *hdr, int fd) {
@@ -275,7 +298,7 @@ static int qrtr_node_enqueue(const void *data, size_t len,
 
         memcpy(hdr + 1, data, len);
         dump_qrtr(hdr, size, '>');
-        send_qrtr_to_dev(hdr, cdc_wdm_fd);
+        rc = send_qrtr_to_dev(hdr, cdc_wdm_fd);
         free(hdr);
     }
 
@@ -470,13 +493,23 @@ static void release_qrtr_client_id(QRTR_PROXY_CONNECTION *qrtr_con, uint8_t QMIT
 static void accept_qrtr_connection(int serverfd) {
     int clientfd = -1;
     int flags;
+    unsigned client_count = 0;
     unsigned char addr[128];
     socklen_t alen = sizeof(addr);
+    struct qlistnode *con_node;
     QRTR_PROXY_CONNECTION *qrtr_con;
 
     clientfd = accept(serverfd, (struct sockaddr *)addr, &alen);
     if (clientfd < 0) {
         dprintf("accept failed: %s\n", strerror(errno));
+        return;
+    }
+
+    qlist_for_each(con_node, &qrtr_proxy_connection)
+        client_count++;
+    if (client_count >= QRTR_PROXY_MAX_CLIENTS) {
+        dprintf("reject client(%d): connection limit reached\n", clientfd);
+        close(clientfd);
         return;
     }
 
@@ -496,6 +529,12 @@ static void accept_qrtr_connection(int serverfd) {
 
     qlist_init(&qrtr_con->qnode);
     qlist_init(&qrtr_con->client_qnode);
+    if (proxy_stream_init(&qrtr_con->input, PROXY_STREAM_QMI,
+        QRTR_PROXY_STREAM_CAP) != 0) {
+        free(qrtr_con);
+        close(clientfd);
+        return;
+    }
     qrtr_con->ClientFd= clientfd;
     qrtr_con->AccessTime = 0;
     dprintf("+++ ClientFd=%d\n", qrtr_con->ClientFd);
@@ -518,6 +557,7 @@ static void cleanup_qrtr_connection(int clientfd) {
            
             dprintf("--- ClientFd=%d\n", qrtr_con->ClientFd);    
             close(qrtr_con->ClientFd);
+            proxy_stream_destroy(&qrtr_con->input);
             qlist_remove(&qrtr_con->qnode);
             free(qrtr_con);
             find = 1;
@@ -739,6 +779,15 @@ static int recv_qmi_from_client(PQCQMIMSG pQMI, int clientfd) {
     return 0;
 }
 
+static int dispatch_qrtr_client_frame(const unsigned char *data, size_t length,
+    void *arg)
+{
+    QRTR_PROXY_CONNECTION *qrtr_con = arg;
+
+    (void)length;
+    return recv_qmi_from_client((PQCQMIMSG)data, qrtr_con->ClientFd);
+}
+
 static int qrtr_proxy_init(void) {
     unsigned i;
     int qrtr_sync_done = 0;
@@ -787,7 +836,7 @@ static void *qrtr_proxy_loop(void *param)
         return NULL;
 
     while (cdc_wdm_fd > 0 && qrtr_proxy_quit == 0) {
-        struct pollfd pollfds[32];
+        struct pollfd pollfds[2+QRTR_PROXY_MAX_CLIENTS];
         int ne, ret, nevents = 0;
         ssize_t nreads;
 
@@ -868,7 +917,7 @@ static void *qrtr_proxy_loop(void *param)
                 recv_qrtr_from_dev(hdr);
             }
             else {
-                PQCQMIMSG pQMI = (PQCQMIMSG)rx_buf;
+                QRTR_PROXY_CONNECTION *connection = NULL;
 
                 nreads = read(fd, rx_buf, 8192);
                 if (nreads <= 0) {
@@ -876,12 +925,18 @@ static void *qrtr_proxy_loop(void *param)
                     cleanup_qrtr_connection(fd);
                     break;
                 }
-                else if (nreads != (le16toh(pQMI->QMIHdr.Length) + 1)) {
-                    dprintf("%s nreads=%d,  pQCQMI->QMIHdr.Length = %d\n",  __func__, (int)nreads, le16toh(pQMI->QMIHdr.Length));
-                    continue;
-                }
 
-                recv_qmi_from_client(pQMI, fd);
+                qlist_for_each(con_node, &qrtr_proxy_connection) {
+                    qrtr_con = qnode_to_item(con_node, QRTR_PROXY_CONNECTION, qnode);
+                    if (qrtr_con->ClientFd == fd) {
+                        connection = qrtr_con;
+                        break;
+                    }
+                }
+                if (connection == NULL || proxy_stream_feed(&connection->input,
+                    rx_buf, (size_t)nreads, dispatch_qrtr_client_frame,
+                    connection) != 0)
+                    cleanup_qrtr_connection(fd);
             }
         }
     }
@@ -922,7 +977,11 @@ int main(int argc, char *argv[]) {
     while ( -1 != (opt = getopt(argc, argv, "d:i:vh"))) {
         switch (opt) {
             case 'd':
-                strcpy(cdc_wdm, optarg);
+                if (optarg[0] == '\0' ||
+                    snprintf(cdc_wdm, sizeof(cdc_wdm), "%s", optarg) >= (int)sizeof(cdc_wdm)) {
+                    dprintf("device name is empty or too long\n");
+                    return 1;
+                }
                 break;
             case 'v':
                 verbose_debug = 1;
@@ -933,7 +992,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    sprintf(servername, "quectel-qrtr-proxy%c", cdc_wdm[strlen(cdc_wdm)-1]);
+    snprintf(servername, sizeof(servername), "quectel-qrtr-proxy%c", cdc_wdm[strlen(cdc_wdm)-1]);
     dprintf("Will use cdc-wdm='%s', proxy='%s'\n", cdc_wdm, servername);
 
     while (qrtr_proxy_quit == 0) {

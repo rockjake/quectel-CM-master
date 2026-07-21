@@ -19,7 +19,7 @@ LDFLAGS += -lpthread -ldl -lrt
 
 QL_CM_HEADERS := $(wildcard *.h)
 
-.PHONY: all release debug qmi-proxy mbim-proxy qrtr-proxy atc-proxy clean
+.PHONY: all release debug test qmi-proxy mbim-proxy qrtr-proxy atc-proxy clean
 
 all: release qrtr-proxy
 
@@ -31,20 +31,26 @@ quectel-CM: $(QL_CM_SRC) $(QL_CM_DHCP) $(QL_CM_HEADERS)
 debug: clean
 	$(CC) $(CFLAGS) -g -DCM_DEBUG $(QL_CM_SRC) $(QL_CM_DHCP) -o quectel-CM $(LDFLAGS)
 
+test: proxy-stream-test
+	./proxy-stream-test
+
+proxy-stream-test: proxy_stream_test.c proxy_stream.c proxy_stream.h
+	$(CC) $(CFLAGS) proxy_stream_test.c proxy_stream.c -o $@
+
 qmi-proxy: quectel-qmi-proxy
 
-quectel-qmi-proxy: quectel-qmi-proxy.c
-	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+quectel-qmi-proxy: quectel-qmi-proxy.c proxy_stream.c proxy_stream.h
+	$(CC) $(CFLAGS) quectel-qmi-proxy.c proxy_stream.c -o $@ $(LDFLAGS)
 
 mbim-proxy: quectel-mbim-proxy
 
-quectel-mbim-proxy: quectel-mbim-proxy.c
-	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+quectel-mbim-proxy: quectel-mbim-proxy.c proxy_stream.c proxy_stream.h
+	$(CC) $(CFLAGS) quectel-mbim-proxy.c proxy_stream.c -o $@ $(LDFLAGS)
 
 qrtr-proxy: quectel-qrtr-proxy
 
-quectel-qrtr-proxy: quectel-qrtr-proxy.c
-	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+quectel-qrtr-proxy: quectel-qrtr-proxy.c proxy_stream.c proxy_stream.h
+	$(CC) $(CFLAGS) quectel-qrtr-proxy.c proxy_stream.c -o $@ $(LDFLAGS)
 
 atc-proxy: quectel-atc-proxy
 
@@ -52,4 +58,4 @@ quectel-atc-proxy: quectel-atc-proxy.c atchannel.c at_tok.c util.c proxy_peer.c 
 	$(CC) $(CFLAGS) quectel-atc-proxy.c atchannel.c at_tok.c util.c proxy_peer.c proxy_queue.c proxy_stream.c -o $@ $(LDFLAGS)
 
 clean:
-	$(RM) *.o quectel-CM quectel-qmi-proxy quectel-mbim-proxy quectel-atc-proxy quectel-qrtr-proxy
+	$(RM) *.o quectel-CM quectel-qmi-proxy quectel-mbim-proxy quectel-atc-proxy quectel-qrtr-proxy proxy-stream-test

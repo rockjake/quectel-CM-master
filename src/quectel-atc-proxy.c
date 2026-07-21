@@ -81,6 +81,7 @@ typedef struct {
 
 #define ATC_STREAM_CAP 4095U
 #define ATC_QUEUE_MAX_AGE_MS 5000U
+#define ATC_PROXY_MAX_CLIENTS 64U
 
 static int atc_proxy_quit = 0;
 static pthread_t thread_id = 0;
@@ -243,13 +244,25 @@ static int create_local_server(const char *name) {
 static void accept_atc_connection(int serverfd) {
     int clientfd = -1;
     int flags;
+    unsigned client_count = 0;
     unsigned char addr[128];
     socklen_t alen = sizeof(addr);
+    struct qlistnode *con_node;
     ATC_PROXY_CONNECTION *atc_con;
 
     clientfd = accept(serverfd, (struct sockaddr *)addr, &alen);
     if (clientfd < 0) {
         dprintf("accept failed: %s\n", strerror(errno));
+        return;
+    }
+
+    pthread_mutex_lock(&atc_proxy_connection_mutex);
+    qlist_for_each(con_node, &atc_proxy_connection)
+        client_count++;
+    pthread_mutex_unlock(&atc_proxy_connection_mutex);
+    if (client_count >= ATC_PROXY_MAX_CLIENTS) {
+        dprintf("reject client(%d): connection limit reached\n", clientfd);
+        close(clientfd);
         return;
     }
 
@@ -390,7 +403,7 @@ static void *atc_proxy_loop(void *param)
     dprintf("%s enter thread_id %p\n", __func__, (void *)pthread_self());
 
     while (atc_dev_fd > 0 && atc_proxy_quit == 0) {
-        struct pollfd pollfds[2+64];
+        struct pollfd pollfds[2+ATC_PROXY_MAX_CLIENTS];
         int ne, ret, nevents = 0;
         ssize_t nreads;
 
@@ -552,11 +565,16 @@ int main(int argc, char *argv[]) {
 
     optind = 1;
     signal(SIGINT, sig_action);
+    qlist_init(&atc_proxy_connection);
 
     while ( -1 != (opt = getopt(argc, argv, "d:i:vh"))) {
         switch (opt) {
             case 'd':
-                strcpy(atc_dev, optarg);
+                if (optarg[0] == '\0' ||
+                    snprintf(atc_dev, sizeof(atc_dev), "%s", optarg) >= (int)sizeof(atc_dev)) {
+                    dprintf("device name is empty or too long\n");
+                    return 1;
+                }
                 break;
             case 'v':
                 verbose_debug = 1;
@@ -572,7 +590,7 @@ int main(int argc, char *argv[]) {
         return -1;
     }
 
-          sprintf(servername, "quectel-atc-proxy%c", atc_dev[strlen(atc_dev) - 1]);
+    snprintf(servername, sizeof(servername), "quectel-atc-proxy%c", atc_dev[strlen(atc_dev) - 1]);
     dprintf("Will use atc-dev='%s', proxy='%s'\n", atc_dev, servername);
 
     while (atc_proxy_quit == 0) {

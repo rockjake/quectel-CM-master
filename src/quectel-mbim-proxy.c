@@ -33,6 +33,7 @@
 #include <getopt.h>
 #include <time.h>
 #include "qendian.h"
+#include "proxy_stream.h"
 
 #define QUECTEL_MBIM_PROXY "quectel-mbim-proxy"
 #define safe_close(_fd) do { if (_fd >= 0) { close(_fd); _fd = -1; } } while(0)
@@ -67,6 +68,7 @@ typedef struct {
 typedef struct {
     int client_fd;
     int client_idx;
+    struct proxy_stream input;
 } CM_CLIENT_T;
 
 static unsigned char cm_recv_buffer[4096];
@@ -233,6 +235,11 @@ static int handle_client_connect(int server_fd)
 
     for (i = 0; i < CM_MAX_CLIENT; i++) {
         if (cm_clients[i].client_fd < 0) {
+            if (proxy_stream_init(&cm_clients[i].input, PROXY_STREAM_MBIM,
+                sizeof(cm_recv_buffer)) != 0) {
+                close(client_fd);
+                return -1;
+            }
             cm_clients[i].client_fd = client_fd;
             cm_clients[i].client_idx= i+1;
             mbim_debug("%s client_fd=%d, client_idx=%d\n", __func__, cm_clients[i].client_fd, cm_clients[i].client_idx);
@@ -253,6 +260,7 @@ static void handle_client_disconnect(int client_fd)
             mbim_debug("%s client_fd=%d, client_idx=%d\n", __func__, cm_clients[i].client_fd, cm_clients[i].client_idx);
             safe_close(cm_clients[i].client_fd);
             cm_clients[i].client_idx = 0;
+            proxy_stream_destroy(&cm_clients[i].input);
             return;
         }
     }
@@ -291,13 +299,27 @@ static int handle_client_request(int mbim_dev_fd, int client_fd, void *pdata, in
     /* transfer TransicationID to proxy transicationID and record in sender list */
     pRequest->TransactionId = htole32(TransactionId | (client_idx << TID_SHIFT));
     if (verbose) mbim_debug("REQ client_fd=%d, client_idx=%d, tid=%u\n",
-        cm_clients[client_idx].client_fd, cm_clients[client_idx].client_idx, TransactionId);
-            ret = write_all_until_deadline (mbim_dev_fd, pRequest, len);
+        cm_clients[i].client_fd, cm_clients[i].client_idx, TransactionId);
+    ret = write_all_until_deadline (mbim_dev_fd, pRequest, len);
     if (ret == len)
         return 0;
 
 error:
     return -1;
+}
+
+typedef struct {
+    int mbim_dev_fd;
+    CM_CLIENT_T *client;
+} MBIM_CLIENT_DISPATCH_T;
+
+static int dispatch_mbim_client_frame(const unsigned char *data, size_t length,
+    void *arg)
+{
+    MBIM_CLIENT_DISPATCH_T *dispatch = arg;
+
+    return handle_client_request(dispatch->mbim_dev_fd,
+        dispatch->client->client_fd, (void *)data, (int)length);
 }
 
 /*
@@ -407,10 +429,8 @@ static int proxy_loop(int mbim_dev_fd)
                         mbim_debug("%s read fd=%d, len=%d, errno: %d(%s)\n", __func__, fd, len, errno, strerror(errno));
                         if (fd == mbim_dev_fd)
                             goto error;
-                        else
-                            handle_client_disconnect(fd);
-
-                        return len;
+                        handle_client_disconnect(fd);
+                        continue;
                     }
 
                     if (fd == mbim_dev_fd) {
@@ -430,7 +450,22 @@ static int proxy_loop(int mbim_dev_fd)
                         }
                     }
                     else {
-                        handle_client_request(mbim_dev_fd, fd, cm_recv_buffer, len);
+                        MBIM_CLIENT_DISPATCH_T dispatch;
+
+                        for (i = 0; i < CM_MAX_CLIENT; i++) {
+                            if (cm_clients[i].client_fd == fd)
+                                break;
+                        }
+                        if (i == CM_MAX_CLIENT) {
+                            handle_client_disconnect(fd);
+                            continue;
+                        }
+                        dispatch.mbim_dev_fd = mbim_dev_fd;
+                        dispatch.client = &cm_clients[i];
+                        if (proxy_stream_feed(&cm_clients[i].input,
+                            cm_recv_buffer, (size_t)len,
+                            dispatch_mbim_client_frame, &dispatch) != 0)
+                            handle_client_disconnect(fd);
                     }
             }
         }
@@ -440,6 +475,7 @@ error:
     safe_close(mbim_server_fd);
     for (i = 0; i < CM_MAX_CLIENT; i++) {
         safe_close(cm_clients[i].client_fd);
+        proxy_stream_destroy(&cm_clients[i].input);
     }
 
     mbim_debug("%s exit\n", __func__);

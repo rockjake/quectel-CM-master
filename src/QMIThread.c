@@ -1199,7 +1199,8 @@ static int requestGetSIMStatus(SIM_Status *pSIMStatus) { //RIL_REQUEST_GET_SIM_S
         "SIM_READY", /* SIM_READY means the radio state is RADIO_STATE_SIM_READY */
         "SIM_PIN",
         "SIM_PUK",
-        "SIM_NETWORK_PERSONALIZATION"
+        "SIM_NETWORK_PERSONALIZATION",
+        "SIM_BAD"
     };
 
     if (s_9x07)
