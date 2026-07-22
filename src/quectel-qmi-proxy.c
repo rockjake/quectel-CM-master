@@ -714,6 +714,7 @@ int main(int argc, char *argv[]) {
     optind = 1;
 
     signal(SIGINT, sig_action);
+    signal(SIGPIPE, SIG_IGN);
 
     while ( -1 != (opt = getopt(argc, argv, "d:i:vh"))) {
         switch (opt) {

@@ -972,6 +972,7 @@ int main(int argc, char *argv[]) {
 
     signal(SIGINT, sig_action);
     signal(SIGTERM, sig_action);
+    signal(SIGPIPE, SIG_IGN);
 
     optind = 1;
     while ( -1 != (opt = getopt(argc, argv, "d:i:vh"))) {

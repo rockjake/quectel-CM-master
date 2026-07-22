@@ -2774,21 +2774,30 @@ static int mbim_ip_config(PROFILE_T *profile, int sessionID) {
 int mbim_proxy_configure(const char *dev) {
     MBIM_MESSAGE_HEADER *pRequest = NULL;
     MBIM_COMMAND_DONE_T *pCmdDone = NULL;
+    MBIM_COMMAND_MSG_T *command;
     MBIM_LIBQMI_PROXY_CONFIG_T *cfg;
+    UINT32 information_length;
+    size_t device_path_size;
     int err;
 
+    device_path_size = strlen(dev) * 2;
+    information_length = sizeof(*cfg) + device_path_size + 2;
     pRequest = compose_basic_connect_command(
                                                     MBIM_CID_PROXY_CONTROL_CONFIGURATION,
                                                     MBIM_CID_CMD_TYPE_SET,
                                                     NULL,
-                                                    sizeof(*cfg) + strlen(dev)*2);
+                                                    information_length);
     if (pRequest) {
-        memcpy(((MBIM_COMMAND_MSG_T *)pRequest)->DeviceServiceId.uuid, str2uuid(UUID_LIBMBIM_PROXY), 16);
-        cfg = (MBIM_LIBQMI_PROXY_CONFIG_T *)((MBIM_COMMAND_MSG_T *)pRequest)->InformationBuffer;
+        command = (MBIM_COMMAND_MSG_T *)pRequest;
+        memcpy(command->DeviceServiceId.uuid, str2uuid(UUID_LIBMBIM_PROXY), 16);
+        command->InformationBufferLength = htole32(information_length);
+        cfg = (MBIM_LIBQMI_PROXY_CONFIG_T *)command->InformationBuffer;
+        memset(cfg, 0, information_length);
 
-        cfg->DevicePathOffset = sizeof(*cfg);
-        cfg->DevicePathSize = char2wchar(dev, strlen(dev), cfg->DataBuffer, strlen(dev)*2);
-        cfg->Timeout = 15;
+        cfg->DevicePathOffset = htole32(sizeof(*cfg));
+        cfg->DevicePathSize = htole32(char2wchar(dev, strlen(dev),
+            cfg->DataBuffer, device_path_size));
+        cfg->Timeout = htole32(15);
     }
 
     err = mbim_send_command(pRequest, &pCmdDone, mbim_default_timeout);

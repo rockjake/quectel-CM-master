@@ -565,6 +565,7 @@ int main(int argc, char *argv[]) {
 
     optind = 1;
     signal(SIGINT, sig_action);
+    signal(SIGPIPE, SIG_IGN);
     qlist_init(&atc_proxy_connection);
 
     while ( -1 != (opt = getopt(argc, argv, "d:i:vh"))) {

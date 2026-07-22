@@ -505,6 +505,8 @@ int main(int argc, char **argv)
     char *optstr = "d:vh";
     const char *device = "/dev/cdc-wdm0";
 
+    signal(SIGPIPE, SIG_IGN);
+
     struct option options[] = {
         {"verbose", no_argument,        NULL, 'v'},
         {"device", required_argument,   NULL, 'd'},

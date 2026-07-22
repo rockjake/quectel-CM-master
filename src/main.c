@@ -1185,6 +1185,7 @@ int main(int argc, char *argv[])
     signal(SIGINT, ql_sigaction);
     signal(SIGTERM, ql_sigaction);
     signal(SIGALRM, ql_sigaction);
+    signal(SIGPIPE, SIG_IGN);
 
     do {
         ret = quectel_CM(ctx);
