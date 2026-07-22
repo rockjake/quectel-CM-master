@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include <sys/timeb.h>
 #include <stdarg.h>
+#include <sys/types.h>
 
 #include "QMIThread.h"
 #define LOGE dbg_time
@@ -42,7 +43,12 @@
 #define HANDSHAKE_TIMEOUT_MSEC 1000
 
 static pthread_t s_tid_reader;
+static int s_reader_started;
 static int s_fd = -1;    /* fd of the AT channel */
+static int s_wakeup[2] = {-1, -1};
+static pthread_mutex_t s_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_lifecycle_cond = PTHREAD_COND_INITIALIZER;
+static int s_close_in_progress;
 static ATUnsolHandler s_unsolHandler;
 static int s_atc_proxy = 0;    /* fd of the AT channel */
 
@@ -76,6 +82,33 @@ static ATResponse *sp_response = NULL;
 static void (*s_onTimeout)(void) = NULL;
 static void (*s_onReaderClosed)(void) = NULL;
 static int s_readerClosed;
+
+static int is_secret_command(const char *command)
+{
+    return strStartsWith(command, "AT+CPIN") || strStartsWith(command, "AT+QICSGP")
+        || strStartsWith(command, "AT+CGAUTH") || strStartsWith(command, "AT+QCPDPP");
+}
+
+static void log_at_command(const char *command, int ctrl_z)
+{
+    if (ctrl_z) {
+        LOGD("AT> [redacted]^Z");
+        return;
+    }
+    if (is_secret_command(command))
+        LOGD("AT> [redacted]");
+    else
+        LOGD("AT> %s", command);
+}
+
+static void log_at_line(const char *line)
+{
+    if (strStartsWith(line, "+CPIN:") || strStartsWith(line, "+QICSGP:")
+        || strStartsWith(line, "+CGAUTH:") || strStartsWith(line, "+QCPDPP:"))
+        LOGD("AT< [redacted]");
+    else
+        LOGD("AT< %s", line);
+}
 
 static void onReaderClosed();
 static int writeCtrlZ (const char *s);
@@ -113,8 +146,14 @@ static void addIntermediate(const char *line)
     ATLine *p_new;
 
     p_new = (ATLine  *) malloc(sizeof(ATLine));
+    if (p_new == NULL)
+        return;
 
     p_new->line = strdup(line);
+    if (p_new->line == NULL) {
+        free(p_new);
+        return;
+    }
 
     /* note: this adds to the head of the list, so the list
        will be in reverse order of lines received. the order is flipped
@@ -215,6 +254,9 @@ static int isSMSUnsolicited(const char *line)
 static void handleFinalResponse(const char *line)
 {
     sp_response->finalResponse = strdup(line);
+
+    if (sp_response->finalResponse == NULL)
+        sp_response->finalResponse = strdup("ERROR");
 
     pthread_cond_signal(&cm_command_cond);
 }
@@ -366,7 +408,7 @@ static const char *readline()
     }
 
     while (p_eol == NULL) {
-        if (0 == MAX_AT_RESPONSE - (p_read - s_ATBuffer)) {
+        if (MAX_AT_RESPONSE - (p_read - s_ATBuffer) <= 1) {
             LOGE("ERROR: Input line exceeded buffer\n");
             /* ditch buffer and start over again */
             s_ATBufferCur = s_ATBuffer;
@@ -375,14 +417,16 @@ static const char *readline()
         }
 
         do {
-            while (s_fd > 0) {
-                struct pollfd pollfds[1] = {{s_fd, POLLIN, 0}};
+            while (s_fd >= 0) {
+                struct pollfd pollfds[2] = {{s_fd, POLLIN, 0}, {s_wakeup[0], POLLIN, 0}};
                 int ret;
             
                 do {
-                    ret = poll(pollfds, 1, -1);
+                    ret = poll(pollfds, 2, -1);
                 } while ((ret < 0) && (errno == EINTR));
 
+                if (pollfds[1].revents & POLLIN)
+                    return NULL;
                 if (pollfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                     break;
                 } else if   (pollfds[0].revents & (POLLIN))  {
@@ -391,7 +435,7 @@ static const char *readline()
             };
 
             count = (s_fd == -1) ? 0 : read(s_fd, p_read,
-                            MAX_AT_RESPONSE - (p_read - s_ATBuffer));
+                            MAX_AT_RESPONSE - (p_read - s_ATBuffer) - 1);
         } while (count < 0 && errno == EINTR);
 
         if (count > 0) {
@@ -424,7 +468,7 @@ static const char *readline()
     s_ATBufferCur = p_eol + 1; /* this will always be <= p_read,    */
                               /* and there will be a \0 at *p_read */
 
-    LOGD("AT< %s", ret);
+    log_at_line(ret);
     return ret;
 }
 
@@ -432,18 +476,17 @@ static const char *readline()
 static void onReaderClosed()
 {
     LOGE("%s", __func__);
-    if (s_onReaderClosed != NULL && s_readerClosed == 0) {
+    void (*on_close)(void) = NULL;
 
-        pthread_mutex_lock(&cm_command_mutex);
-
+    pthread_mutex_lock(&cm_command_mutex);
+    if (s_readerClosed == 0) {
         s_readerClosed = 1;
-
+        on_close = s_onReaderClosed;
         pthread_cond_signal(&cm_command_cond);
-
-        pthread_mutex_unlock(&cm_command_mutex);
-
-        s_onReaderClosed();
     }
+    pthread_mutex_unlock(&cm_command_mutex);
+    if (on_close != NULL)
+        on_close();
 }
 
 
@@ -471,6 +514,7 @@ static void *readerLoop(void *arg)
             line2 = readline();
 
             if (line2 == NULL) {
+                free(line1);
                 break;
             }
 
@@ -506,7 +550,7 @@ static int writeline (const char *s)
         return AT_ERROR_CHANNEL_CLOSED;
     }
 
-    LOGD("AT> %s", s);
+    log_at_command(s, 0);
 
     AT_DUMP( ">> ", s, strlen(s) );
 
@@ -528,7 +572,9 @@ static int writeline (const char *s)
             return AT_ERROR_GENERIC;
         }
 
-        cur += written;
+        if (written == 0)
+            return AT_ERROR_GENERIC;
+        cur += (size_t)written;
     }
 
 #if 1 //Quectel send '\r' maybe fail via USB controller: Intel Corporation 7 Series/C210 Series Chipset Family USB xHCI Host Controller (rev 04)
@@ -541,7 +587,7 @@ static int writeline (const char *s)
 
     do {
         written = write (s_fd, "\r" , 1);
-    } while ((written < 0 && errno == EINTR) || (written == 0));
+    } while (written < 0 && errno == EINTR);
     
     if (written < 0) {
         return AT_ERROR_GENERIC;
@@ -559,7 +605,7 @@ static int writeCtrlZ (const char *s)
         return AT_ERROR_CHANNEL_CLOSED;
     }
 
-    LOGD("AT> %s^Z", s);
+    log_at_command(s, 1);
 
     AT_DUMP( ">* ", s, strlen(s) );
 
@@ -573,14 +619,16 @@ static int writeCtrlZ (const char *s)
             return AT_ERROR_GENERIC;
         }
 
-        cur += written;
+        if (written == 0)
+            return AT_ERROR_GENERIC;
+        cur += (size_t)written;
     }
 
     /* the ^Z  */
 
     do {
         written = write (s_fd, "\032" , 1);
-    } while ((written < 0 && errno == EINTR) || (written == 0));
+    } while (written < 0 && errno == EINTR);
 
     if (written < 0) {
         return AT_ERROR_GENERIC;
@@ -591,7 +639,7 @@ static int writeCtrlZ (const char *s)
 
 static int writeraw (const char *s, size_t len) {
     size_t cur = 0;
-    ssize_t written;
+    ssize_t written = 0;
 
     if (s_fd < 0 || s_readerClosed > 0) {
         return AT_ERROR_CHANNEL_CLOSED;
@@ -614,7 +662,9 @@ static int writeraw (const char *s, size_t len) {
             return AT_ERROR_GENERIC;
         }
 
-        cur += written;
+        if (written == 0)
+            return AT_ERROR_GENERIC;
+        cur += (size_t)written;
     }
 
     if (written < 0) {
@@ -643,8 +693,18 @@ static void clearPendingCommand()
 int at_open(int fd, ATUnsolHandler h, int proxy)
 {
     int ret;
+    int attr_initialized = 0;
     pthread_attr_t attr;
 
+    if (fd < 0)
+        return -1;
+
+    at_close();
+
+    if (pipe(s_wakeup) != 0)
+        return -1;
+
+    pthread_mutex_lock(&s_lifecycle_mutex);
     s_fd = fd;
     s_unsolHandler = h;
     s_readerClosed = 0;
@@ -654,35 +714,86 @@ int at_open(int fd, ATUnsolHandler h, int proxy)
     s_smsPDU = NULL;
     sp_response = NULL;
     
-    ret = pthread_attr_init(&attr);
-    if (ret != 0)
-        return -1;
-
-    ret = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    ret = pthread_attr_init (&attr);
     if (ret != 0) {
-        pthread_attr_destroy(&attr);
-        return -1;
+        LOGE("pthread_attr_init failed: %s (%d)", strerror(ret), ret);
+        goto error;
     }
+    attr_initialized = 1;
 
     ret = pthread_create(&s_tid_reader, &attr, readerLoop, NULL);
     pthread_attr_destroy(&attr);
+    attr_initialized = 0;
 
     if (ret != 0) {
-        LOGE("readerLoop create fail: %s", strerror(ret));
-        return -1;
+        LOGE("pthread_create failed: %s (%d)", strerror(ret), ret);
+        goto error;
     }
 
+    s_reader_started = 1;
+    pthread_mutex_unlock(&s_lifecycle_mutex);
+
     return 0;
+
+error:
+    if (attr_initialized) {
+        pthread_attr_destroy(&attr);
+    }
+    pthread_mutex_unlock(&s_lifecycle_mutex);
+    close(s_wakeup[0]);
+    close(s_wakeup[1]);
+    s_wakeup[0] = s_wakeup[1] = -1;
+    return -1;
 }
 
 /* FIXME is it ok to call this from the reader and the command thread? */
 void at_close()
 {
+    pthread_t reader;
+    int fd;
+    int wake;
+    int join_reader;
+
     dbg_time("at_close");
-    if (s_fd >= 0) {
-        close(s_fd);
+
+    pthread_mutex_lock(&s_lifecycle_mutex);
+    while (s_close_in_progress)
+        pthread_cond_wait(&s_lifecycle_cond, &s_lifecycle_mutex);
+    if (s_fd < 0 && !s_reader_started) {
+        pthread_mutex_unlock(&s_lifecycle_mutex);
+        return;
     }
+    s_close_in_progress = 1;
+    fd = s_fd;
     s_fd = -1;
+    wake = s_wakeup[1];
+    reader = s_tid_reader;
+    join_reader = s_reader_started && !pthread_equal(reader, pthread_self());
+    pthread_mutex_unlock(&s_lifecycle_mutex);
+
+    if (fd >= 0)
+        close(fd);
+    if (wake >= 0) {
+        ssize_t wake_result = write(wake, "x", 1);
+        (void)wake_result;
+    }
+    if (join_reader)
+        pthread_join(reader, NULL);
+
+    pthread_mutex_lock(&s_lifecycle_mutex);
+    if (join_reader)
+        s_reader_started = 0;
+    if (s_wakeup[0] >= 0) {
+        close(s_wakeup[0]);
+        s_wakeup[0] = -1;
+    }
+    if (s_wakeup[1] >= 0) {
+        close(s_wakeup[1]);
+        s_wakeup[1] = -1;
+    }
+    s_close_in_progress = 0;
+    pthread_cond_broadcast(&s_lifecycle_cond);
+    pthread_mutex_unlock(&s_lifecycle_mutex);
 
     pthread_mutex_lock(&cm_command_mutex);
 
@@ -697,7 +808,10 @@ void at_close()
 
 static ATResponse * at_response_new()
 {
-    return (ATResponse *) calloc(1, sizeof(ATResponse));
+    ATResponse *response = (ATResponse *) calloc(1, sizeof(ATResponse));
+    if (response == NULL)
+        LOGE("AT response allocation failed");
+    return response;
 }
 
 void at_response_free(ATResponse *p_response)
@@ -773,6 +887,10 @@ static int at_send_command_full_nolock (const char *command, ATCommandType type,
     s_responsePrefix = responsePrefix;
     s_smsPDU = smspdu;
     sp_response = at_response_new();
+    if (sp_response == NULL) {
+        err = AT_ERROR_GENERIC;
+        goto error;
+    }
 
     while (sp_response->finalResponse == NULL && s_readerClosed == 0) {
         err = pthread_cond_timeout_np(&cm_command_cond, &cm_command_mutex, timeoutMsec);
@@ -1040,5 +1158,13 @@ void at_set_on_timeout(void (*onTimeout)(void))
  */
 void at_set_on_reader_closed(void (*onClose)(void))
 {
+    int call_now = 0;
+
+    pthread_mutex_lock(&cm_command_mutex);
     s_onReaderClosed = onClose;
+    call_now = (onClose != NULL && s_readerClosed != 0);
+    pthread_mutex_unlock(&cm_command_mutex);
+
+    if (call_now)
+        onClose();
 }

@@ -28,8 +28,9 @@
 #include <sys/types.h>
 #include <limits.h>
 #include <inttypes.h>
+#include <stdarg.h>
 
-extern int asprintf(char **s, const char *fmt, ...);
+extern int vasprintf(char **s, const char *fmt, va_list ap);
 
 #include "QMIThread.h"
 
@@ -46,6 +47,25 @@ static int s_pdp;
     || p_response == NULL \
     || p_response->finalResponse == NULL \
     || p_response->success == 0)
+
+static int format_at_command(char **cmd, const char *fmt, ...) {
+    va_list ap;
+    char *formatted = NULL;
+    int len;
+
+    va_start(ap, fmt);
+    len = vasprintf(&formatted, fmt, ap);
+    va_end(ap);
+
+    if (len < 0) {
+        free(formatted);
+        *cmd = NULL;
+        return -ENOMEM;
+    }
+
+    *cmd = formatted;
+    return 0;
+}
 
 static int atc_init(PROFILE_T *profile) {
     int err;
@@ -90,7 +110,9 @@ static int atc_init(PROFILE_T *profile) {
         err = at_tok_scanf(p_response->p_intermediates->line, "%s%d", NULL, &old_nat);
         if (err == 2 && old_nat != new_nat) {
             safe_at_response_free(p_response);
-            asprintf(&cmd, "AT+QCFG=\"NAT\",%d", new_nat);
+            err = format_at_command(&cmd, "AT+QCFG=\"NAT\",%d", new_nat);
+            if (err)
+                goto exit;
             err = at_send_command(cmd, &p_response);
             safe_free(cmd);
             if (!at_response_error(err, p_response)) {
@@ -328,14 +350,17 @@ static int requestEnterSimPin(const char *pPinCode) {
     ATResponse *p_response = NULL;
     char *cmd = NULL;
 
-    asprintf(&cmd, "AT+CPIN=%s", pPinCode);
-    err = at_send_command(cmd, NULL);
+    err = format_at_command(&cmd, "AT+CPIN=%s", pPinCode);
+    if (err)
+        goto exit;
+    err = at_send_command(cmd, &p_response);
     safe_free(cmd);
 
     if (!at_response_error(err, p_response)) {
         retVal = 0;
     }
 
+exit:
     safe_at_response_free(p_response);
     return retVal;
 }
@@ -349,9 +374,8 @@ static int requestSetProfile(PROFILE_T *profile) {
     const char *new_pd = profile->pd ? profile->pd : "";
     const char *ipStr[] = {"NULL", "IPV4", "IPV6", "IPV4V6"};
 
-    dbg_time("%s[%d] %s/%s/%s/%d/%s", __func__,
-        profile->pdp, profile->apn, profile->user, profile->pd,
-        profile->auth,ipStr[profile->iptype]);
+    dbg_time("%s[%d] profile configured auth=%d ip=%s", __func__,
+        profile->pdp, profile->auth, ipStr[profile->iptype]);
 
     if ( !strcmp(profile->old_apn, new_apn) && !strcmp(profile->old_user, new_user)
         && !strcmp(profile->old_pd, new_pd)
@@ -362,13 +386,17 @@ static int requestSetProfile(PROFILE_T *profile) {
         return 0;
     }
 
-    asprintf(&cmd, "AT+QICSGP=%d,%d,\"%s\",\"%s\",\"%s\",%d",
+    err = format_at_command(&cmd, "AT+QICSGP=%d,%d,\"%s\",\"%s\",\"%s\",%d",
         profile->pdp, profile->iptype, new_apn, new_user, new_pd, profile->auth);
+    if (err)
+        return err;
     err = at_send_command(cmd, &p_response);
     safe_free(cmd);
     if (at_response_error(err, p_response)) {
         safe_at_response_free(p_response);
-        asprintf(&cmd, "AT+CGDCONT=%d,\"%s\",\"%s\"", profile->pdp, ipStr[profile->iptype], new_apn);
+        err = format_at_command(&cmd, "AT+CGDCONT=%d,\"%s\",\"%s\"", profile->pdp, ipStr[profile->iptype], new_apn);
+        if (err)
+            return err;
         err = at_send_command(cmd, &p_response);
         safe_free(cmd);
     }
@@ -396,13 +424,17 @@ static int requestGetProfile(PROFILE_T *profile) {
         profile->iptype = 1;
 
 _re_check:
-    asprintf(&cmd, "AT+QICSGP=%d", profile->pdp);
+    err = format_at_command(&cmd, "AT+QICSGP=%d", profile->pdp);
+    if (err)
+        goto _error;
     err = at_send_command_singleline(cmd, "+QICSGP:", &p_response);
     safe_free(cmd);
     if (err == AT_ERROR_INVALID_RESPONSE && p_response == NULL) {
         //bug of RG801H
         safe_at_response_free(p_response);
-        asprintf(&cmd, "AT+QICSGP=%d,%d,\"\",\"\",\"\",0", profile->pdp, profile->iptype);
+        err = format_at_command(&cmd, "AT+QICSGP=%d,%d,\"\",\"\",\"\",0", profile->pdp, profile->iptype);
+        if (err)
+            goto _error;
         err = at_send_command(cmd, &p_response);
         safe_free(cmd);
         if (!at_response_error(err, p_response)) {
@@ -413,9 +445,9 @@ _re_check:
 
     if (!at_response_error(err, p_response)) {
         err = at_tok_scanf(p_response->p_intermediates->line,
-            "%d%s%s%s%d", &old_iptype, &old_apn,  &old_user, &old_pd, &old_auth);
+            "%d%d%s%s%s%d", &pdp, &old_iptype, &old_apn,  &old_user, &old_pd, &old_auth);
 
-        if (err != 4 || pdp != profile->pdp)
+        if (err != 6 || pdp != profile->pdp)
             goto _error;
     }
     else {
@@ -457,9 +489,8 @@ _error:
     profile->old_auth = old_auth;
     profile->old_iptype = old_iptype; 
 
-    dbg_time("%s[%d] %s/%s/%s/%d/%s", __func__,
-        profile->pdp, profile->old_apn, profile->old_user, profile->old_pd,
-        profile->old_auth, ipStr[profile->old_iptype]);
+    dbg_time("%s[%d] stored profile metadata auth=%d ip=%s", __func__,
+        profile->pdp, profile->old_auth, ipStr[profile->old_iptype]);
 
     safe_at_response_free(p_response);
 
@@ -590,7 +621,9 @@ static int requestSetupDataCall(PROFILE_T *profile, int curIpFamily) {
 
     if (strStartsWith(profile->BaseBandVersion, "RG801H") || strStartsWith(profile->BaseBandVersion, "EC200H")) {
         //RG801H will miss USB_CDC_NOTIFY_NETWORK_CONNECTION
-        asprintf(&cmd, "ifconfig %s up", profile->usbnet_adapter);
+        err = format_at_command(&cmd, "ifconfig %s up", profile->usbnet_adapter);
+        if (err)
+            goto _error;
         if (system(cmd)) {};
         safe_free(cmd);
     }
@@ -613,7 +646,9 @@ static int requestSetupDataCall(PROFILE_T *profile, int curIpFamily) {
         safe_at_response_free(p_response);
 
         if (state == 0) {
-            asprintf(&cmd, "AT+CGACT=1,%d", pdp);
+            err = format_at_command(&cmd, "AT+CGACT=1,%d", pdp);
+            if (err)
+                goto _error;
             err = at_send_command(cmd, &p_response);
             safe_free(cmd);
             if (at_response_error(err, p_response))
@@ -622,9 +657,11 @@ static int requestSetupDataCall(PROFILE_T *profile, int curIpFamily) {
     }
 
     if(asr_style_atc)
-        asprintf(&cmd, "AT+QNETDEVCTL=1,%d,%d", pdp, 1);
+        err = format_at_command(&cmd, "AT+QNETDEVCTL=1,%d,%d", pdp, 1);
     else
-        asprintf(&cmd, "AT+QNETDEVCTL=%d,1,%d", pdp, 1);
+        err = format_at_command(&cmd, "AT+QNETDEVCTL=%d,1,%d", pdp, 1);
+    if (err)
+        goto _error;
     err = at_send_command(cmd, &p_response);
     safe_free(cmd);
 
@@ -635,7 +672,9 @@ static int requestSetupDataCall(PROFILE_T *profile, int curIpFamily) {
         int t = 0;
 
         while (t++ < 15) {
-            asprintf(&cmd, "AT+QNETDEVSTATUS=%d", pdp);
+            err = format_at_command(&cmd, "AT+QNETDEVSTATUS=%d", pdp);
+            if (err)
+                goto _error;
             err = at_send_command_singleline(cmd, "+QNETDEVSTATUS", &p_response);
             safe_free(cmd);
             if (err) goto _error;
@@ -674,7 +713,9 @@ static int at_netdevstatus(int pdp, unsigned int *pV4Addr) {
 
     *pV4Addr = 0;
 
-    asprintf(&cmd, "AT+QNETDEVSTATUS=%d", pdp);
+    err = format_at_command(&cmd, "AT+QNETDEVSTATUS=%d", pdp);
+    if (err)
+        goto _error;
     err = at_send_command_singleline(cmd, "+QNETDEVSTATUS", &p_response);
     safe_free(cmd);
     if (at_response_error(err, p_response)) goto _error;
@@ -774,15 +815,18 @@ _error:
 }
 
 static int requestDeactivateDefaultPDP(PROFILE_T *profile, int curIpFamily) {
+    int err;
     char *cmd = NULL;
     int pdp = profile->pdp;
 
     (void)curIpFamily;
 
     if (asr_style_atc)
-        asprintf(&cmd, "AT+QNETDEVCTL=0,%d,%d", pdp, 0);
+        err = format_at_command(&cmd, "AT+QNETDEVCTL=0,%d,%d", pdp, 0);
     else
-        asprintf(&cmd, "AT+QNETDEVCTL=%d,0,%d", pdp, 0);
+        err = format_at_command(&cmd, "AT+QNETDEVCTL=%d,0,%d", pdp, 0);
+    if (err)
+        return err;
     at_send_command(cmd, NULL);
     safe_free(cmd);
 
@@ -806,7 +850,9 @@ static int requestGetIPAddress(PROFILE_T *profile, int curIpFamily) {
         goto _error;
     }
 
-    asprintf(&cmd, "AT+CGPADDR=%d", profile->pdp);
+    err = format_at_command(&cmd, "AT+CGPADDR=%d", profile->pdp);
+    if (err)
+        goto _error;
     err = at_send_command_singleline(cmd, "+CGPADDR:", &p_response);
     safe_free(cmd);
     if (at_response_error(err, p_response))
@@ -1053,4 +1099,3 @@ const struct request_ops atc_request_ops = {
     .requestGetICCID = requestGetICCID,
     .requestGetIMSI = requestGetIMSI,
 };
-

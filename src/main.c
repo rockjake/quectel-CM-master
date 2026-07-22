@@ -30,6 +30,8 @@ extern int ql_ifconfig(int argc, char *argv[]);
 extern int ql_get_netcard_driver_info(const char*);
 extern int ql_capture_usbmon_log(PROFILE_T *profile, const char *log_path);
 extern void ql_stop_usbmon_log(PROFILE_T *profile);
+extern int ql_readlink_string(const char *path, char *target,
+    size_t target_size);
 //UINT ifc_get_addr(const char *ifname);
 extern int cdc_wdm_fd;
 static int s_link = -1;
@@ -256,11 +258,9 @@ static int is_same_linkfile(const char *dir, const char *file,  void *argv[])
     int linksize;
 
     snprintf(linkname, sizeof(linkname), "%.256s/%s", dir, file);
-    linksize = readlink(linkname, filename, sizeof(filename));
-    if (linksize <= 0)
+    linksize = ql_readlink_string(linkname, filename, sizeof(filename));
+    if (linksize < 0)
         return 0;
-
-    filename[linksize] = 0;
     if (strcmp(filename, qmichannel))
         return 0;
 
@@ -290,11 +290,9 @@ static int is_brother_process(const char *dir, const char *file, void *argv[])
     }
 
     snprintf(linkname, sizeof(linkname), "%s/%s/exe", dir, file);
-    linksize = readlink(linkname, filename, sizeof(filename));
-    if (linksize <= 0)
+    linksize = ql_readlink_string(linkname, filename, sizeof(filename));
+    if (linksize < 0)
         return 0;
-
-    filename[linksize] = 0;
 
     pid = atoi(file);
     if (pid >= getpid())
@@ -326,10 +324,10 @@ static int kill_brothers(const char *qmichannel)
     int filenamesize;
     void *argv[2] = {myself, (void *)qmichannel};
 
-    filenamesize = readlink("/proc/self/exe", myself, sizeof(myself));
-    if (filenamesize <= 0)
+    filenamesize = ql_readlink_string("/proc/self/exe", myself,
+        sizeof(myself));
+    if (filenamesize < 0)
         return 0;
-    myself[filenamesize] = 0;
 
     if (ls_dir("/proc", is_brother_process, argv))
         sleep(1);
@@ -949,7 +947,11 @@ static int quectel_CM(PROFILE_T *profile)
         profile->software_interface = get_driver_type(profile);
     }
 
-    ql_qmap_mode_detect(profile);
+    ret = ql_qmap_mode_detect(profile);
+    if (ret < 0) {
+        dbg_time("ql_qmap_mode_detect failed: %d", ret);
+        goto stop_usbmon;
+    }
 
     if (profile->software_interface == SOFTWARE_MBIM) {
         dbg_time("Modem works in MBIM mode");
@@ -991,6 +993,7 @@ static int quectel_CM(PROFILE_T *profile)
         dbg_time("unsupport software_interface %d", profile->software_interface);
     }
 
+stop_usbmon:
     ql_stop_usbmon_log(profile);
 
 error:
@@ -1182,6 +1185,7 @@ int main(int argc, char *argv[])
     signal(SIGINT, ql_sigaction);
     signal(SIGTERM, ql_sigaction);
     signal(SIGALRM, ql_sigaction);
+    signal(SIGPIPE, SIG_IGN);
 
     do {
         ret = quectel_CM(ctx);

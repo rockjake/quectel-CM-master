@@ -27,10 +27,6 @@
 
 #undef RMNET_EGRESS_FORMAT_AGGREGATION //QSDK SPF11.4
 #define RMNET_EGRESS_FORMAT_AGGREGATION         (1U << 31)
-#ifndef RMNET_FLAGS_INGRESS_MAP_CKSUMV5
-#define RMNET_FLAGS_INGRESS_MAP_CKSUMV5           (1U << 5)
-#define RMNET_FLAGS_EGRESS_MAP_CKSUMV5            (1U << 6)
-#endif
 
 #define RMNETCTL_SUCCESS 0
 #define RMNETCTL_LIB_ERR 1
@@ -47,7 +43,6 @@ enum rmnetctl_error_codes_e {
     RMNETCTL_API_ERR_MESSAGE_RECEIVE = 4,
 
     RMNETCTL_INIT_FIRST_ERR = 5,
-    RMNETCTL_INIT_ERR_PROCESS_ID = RMNETCTL_INIT_FIRST_ERR,
     RMNETCTL_INIT_ERR_NETLINK_FD = 6,
     RMNETCTL_INIT_ERR_BIND = 7,
 
@@ -61,10 +56,10 @@ enum rmnetctl_error_codes_e {
 };
 
 struct rmnetctl_hndl_s {
-     uint32_t pid;
-     uint32_t transaction_id;
-     int netlink_fd;
-     struct sockaddr_nl src_addr, dest_addr;
+    uint32_t transaction_id;
+    int netlink_fd;
+    struct sockaddr_nl src_addr;
+    struct sockaddr_nl dest_addr;
 };
 typedef struct rmnetctl_hndl_s rmnetctl_hndl_t;
 
@@ -76,11 +71,6 @@ struct nlmsg {
     struct ifinfomsg ifmsg;
     char data[500];
 };
-
-#define MIN_VALID_PROCESS_ID 0
-#define MIN_VALID_SOCKET_FD 0
-#define KERNEL_PROCESS_ID 0
-#define UNICAST 0
 
 /* IFLA Attributes for the RT RmNet driver */
 enum {
@@ -173,58 +163,37 @@ static int rmnet_get_ack(rmnetctl_hndl_t *hndl, uint16_t *error_code)
 
 static int rtrmnet_ctl_init(rmnetctl_hndl_t **hndl, uint16_t *error_code)
 {
-    struct sockaddr_nl __attribute__((__may_alias__)) *saddr_ptr;
-    int netlink_fd = -1;
-    pid_t pid = 0;
+    int netlink_fd;
 
     if (!hndl || !error_code)
         return RMNETCTL_INVALID_ARG;
 
-    *hndl = (rmnetctl_hndl_t *)malloc(sizeof(rmnetctl_hndl_t));
+    *hndl = calloc(1, sizeof(**hndl));
     if (!*hndl) {
         *error_code = RMNETCTL_API_ERR_HNDL_INVALID;
         return RMNETCTL_LIB_ERR;
     }
 
-    memset(*hndl, 0, sizeof(rmnetctl_hndl_t));
-
-    pid = getpid();
-    if (pid  < MIN_VALID_PROCESS_ID) {
-        free(*hndl);
-        *error_code = RMNETCTL_INIT_ERR_PROCESS_ID;
-        return RMNETCTL_LIB_ERR;
-    }
-    (*hndl)->pid = KERNEL_PROCESS_ID;
     netlink_fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-    if (netlink_fd < MIN_VALID_SOCKET_FD) {
+    if (netlink_fd < 0) {
         free(*hndl);
+        *hndl = NULL;
         *error_code = RMNETCTL_INIT_ERR_NETLINK_FD;
         return RMNETCTL_LIB_ERR;
     }
 
     (*hndl)->netlink_fd = netlink_fd;
-
-    memset(&(*hndl)->src_addr, 0, sizeof(struct sockaddr_nl));
-
     (*hndl)->src_addr.nl_family = AF_NETLINK;
-    (*hndl)->src_addr.nl_pid = (*hndl)->pid;
-
-    saddr_ptr = &(*hndl)->src_addr;
-    if (bind((*hndl)->netlink_fd,
-        (struct sockaddr *)saddr_ptr,
-        sizeof(struct sockaddr_nl)) < 0) {
-        close((*hndl)->netlink_fd);
+    if (bind(netlink_fd, (struct sockaddr *)&(*hndl)->src_addr,
+            sizeof((*hndl)->src_addr)) < 0) {
+        close(netlink_fd);
         free(*hndl);
+        *hndl = NULL;
         *error_code = RMNETCTL_INIT_ERR_BIND;
         return RMNETCTL_LIB_ERR;
     }
 
-    memset(&(*hndl)->dest_addr, 0, sizeof(struct sockaddr_nl));
-
     (*hndl)->dest_addr.nl_family = AF_NETLINK;
-    (*hndl)->dest_addr.nl_pid = KERNEL_PROCESS_ID;
-    (*hndl)->dest_addr.nl_groups = UNICAST;
-
     return RMNETCTL_SUCCESS;
 }
 
@@ -232,10 +201,8 @@ static int rtrmnet_ctl_deinit(rmnetctl_hndl_t *hndl)
 {
     if (!hndl)
         return RMNETCTL_SUCCESS;
-
     close(hndl->netlink_fd);
     free(hndl);
-
     return RMNETCTL_SUCCESS;
 }
 
@@ -263,7 +230,7 @@ static int rtrmnet_ctl_newvnd(rmnetctl_hndl_t *hndl, char *devname, char *vndnam
 
     /* Get index of devname*/
     devindex = if_nametoindex(devname);
-    if (devindex < 0) {
+    if (devindex == 0) {
         *error_code = errno;
         return RMNETCTL_KERNEL_ERR;
     }
@@ -320,8 +287,8 @@ static int rtrmnet_ctl_newvnd(rmnetctl_hndl_t *hndl, char *devname, char *vndnam
 int rtrmnet_ctl_new_vnd(char *devname, char *vndname, uint8_t muxid,
                uint32_t qmap_version, uint32_t ul_agg_cnt, uint32_t ul_agg_size)
 {
-    struct rmnetctl_hndl_s *handle;
-    uint16_t error_code;
+    struct rmnetctl_hndl_s *handle = NULL;
+    uint16_t error_code = RMNETCTL_API_SUCCESS;
     int return_code;
     uint32_t flagconfig = RMNET_FLAGS_INGRESS_DEAGGREGATION;
 
@@ -346,6 +313,7 @@ int rtrmnet_ctl_new_vnd(char *devname, char *vndname, uint8_t muxid,
     if (return_code != RMNETCTL_SUCCESS) {
         dbg_time("rtrmnet_ctl_init error_code: %d, return_code: %d, errno: %d (%s)",
             error_code, return_code, errno, strerror(errno));
+        return return_code;
     }
 
     return_code = rtrmnet_ctl_newvnd(handle, devname, vndname, &error_code,
@@ -465,8 +433,8 @@ static int rtrmnet_ctl_getvnd(rmnetctl_hndl_t *hndl, char *vndname,
 
 int rtrmnet_ctl_get_vnd(char *vndname, int *muxid, int *qmap_version)
 {
-    struct rmnetctl_hndl_s *handle;
-    uint16_t error_code;
+    struct rmnetctl_hndl_s *handle = NULL;
+    uint16_t error_code = RMNETCTL_API_SUCCESS;
     int return_code;
     uint32_t flagconfig = 0;
     uint16_t mux_id = 0;
@@ -505,4 +473,3 @@ int rtrmnet_ctl_get_vnd(char *vndname, int *muxid, int *qmap_version)
 
     return return_code;
 }
-

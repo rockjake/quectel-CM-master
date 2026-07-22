@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 /*
     Copyright 2025 Quectel Wireless Solutions Co.,Ltd
 
@@ -29,10 +31,12 @@
 #include <signal.h>
 #include <inttypes.h>
 #include <getopt.h>
+#include <time.h>
 #include "qendian.h"
+#include "proxy_stream.h"
 
 #define QUECTEL_MBIM_PROXY "quectel-mbim-proxy"
-#define safe_close(_fd) do { if (_fd > 0) { close(_fd); _fd = -1; } } while(0)
+#define safe_close(_fd) do { if (_fd >= 0) { close(_fd); _fd = -1; } } while(0)
 
 #define CM_MAX_CLIENT 32
 #define TID_MASK (0xFFFFFF)
@@ -64,6 +68,7 @@ typedef struct {
 typedef struct {
     int client_fd;
     int client_idx;
+    struct proxy_stream input;
 } CM_CLIENT_T;
 
 static unsigned char cm_recv_buffer[4096];
@@ -94,21 +99,67 @@ const char * get_time(void) {
 
 #define mbim_debug(fmt, args...) do { fprintf(stdout, "%s " fmt, get_time(), ##args); } while(0);
 
-static int non_block_write(int fd, void *data, int len)
+static int write_all_until_deadline(int fd, void *data, int len)
 {
     int ret;
+    int written = 0;
     struct pollfd pollfd = {fd, POLLOUT, 0};
-    ret = poll(&pollfd, 1, 3000);
+    struct timespec now;
+    long long deadline_ms;
 
-    if (ret <= 0) {
-        mbim_debug("%s poll ret=%d, errno: %d(%s)\n", __func__, ret, errno, strerror(errno));
+    if (len < 0)
+        return -1;
+    if (len == 0)
+        return 0;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+        return -1;
+    deadline_ms = (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000 + 3000;
+
+    while (written < len) {
+        int timeout_ms;
+        ssize_t write_ret;
+
+        if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+            return -1;
+        timeout_ms = (int)(deadline_ms - ((long long)now.tv_sec * 1000 + now.tv_nsec / 1000000));
+        if (timeout_ms <= 0) {
+            mbim_debug("%s poll timeout\n", __func__);
+            return -1;
+        }
+
+        pollfd.revents = 0;
+        ret = poll(&pollfd, 1, timeout_ms);
+        if (ret < 0) {
+            if (errno == EINTR)
+                continue;
+            mbim_debug("%s poll ret=%d, errno: %d(%s)\n", __func__, ret, errno, strerror(errno));
+            return -1;
+        }
+        if (ret == 0) {
+            mbim_debug("%s poll timeout\n", __func__);
+            return -1;
+        }
+        if (pollfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            mbim_debug("%s poll revents=0x%x\n", __func__, pollfd.revents);
+            return -1;
+        }
+        if (!(pollfd.revents & POLLOUT))
+            continue;
+
+        write_ret = write(fd, (unsigned char *)data + written, len - written);
+        if (write_ret > 0) {
+            written += (int)write_ret;
+            continue;
+        }
+        if (write_ret < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
+
+        mbim_debug("%s write ret=%zd, errno: %d(%s)\n", __func__, write_ret, errno, strerror(errno));
+        return -1;
     }
 
-    ret = write (fd, data, len);
-    if (ret != len)
-        mbim_debug("%s write ret=%d, errno: %d(%s)\n", __func__, ret, errno, strerror(errno));
-
-    return len;
+    return written;
 }
 
 static int mbim_send_open_msg(int mbim_dev_fd, uint32_t MaxControlTransfer) {
@@ -121,7 +172,7 @@ static int mbim_send_open_msg(int mbim_dev_fd, uint32_t MaxControlTransfer) {
     pRequest->MaxControlTransfer = htole32(MaxControlTransfer);
 
     mbim_debug("%s()\n", __func__);
-    return non_block_write(mbim_dev_fd, pRequest, sizeof(MBIM_OPEN_MSG_T));
+    return write_all_until_deadline(mbim_dev_fd, pRequest, sizeof(MBIM_OPEN_MSG_T));
 }
 
 /*
@@ -176,11 +227,19 @@ static int handle_client_connect(int server_fd)
         return -1;
     }
 
-    if (fcntl(client_fd, F_SETFL, fcntl(client_fd, F_GETFL) | O_NONBLOCK) < 0)
+    if (fcntl(client_fd, F_SETFL, fcntl(client_fd, F_GETFL) | O_NONBLOCK) < 0) {
         mbim_debug("fcntl set client(%d) NONBLOCK attribute failed: %s\n", client_fd, strerror(errno));
+        close(client_fd);
+        return -1;
+    }
 
     for (i = 0; i < CM_MAX_CLIENT; i++) {
-        if (cm_clients[i].client_fd <= 0) {
+        if (cm_clients[i].client_fd < 0) {
+            if (proxy_stream_init(&cm_clients[i].input, PROXY_STREAM_MBIM,
+                sizeof(cm_recv_buffer)) != 0) {
+                close(client_fd);
+                return -1;
+            }
             cm_clients[i].client_fd = client_fd;
             cm_clients[i].client_idx= i+1;
             mbim_debug("%s client_fd=%d, client_idx=%d\n", __func__, cm_clients[i].client_fd, cm_clients[i].client_idx);
@@ -200,6 +259,8 @@ static void handle_client_disconnect(int client_fd)
         if (cm_clients[i].client_fd == client_fd) {
             mbim_debug("%s client_fd=%d, client_idx=%d\n", __func__, cm_clients[i].client_fd, cm_clients[i].client_idx);
             safe_close(cm_clients[i].client_fd);
+            cm_clients[i].client_idx = 0;
+            proxy_stream_destroy(&cm_clients[i].input);
             return;
         }
     }
@@ -231,20 +292,34 @@ static int handle_client_request(int mbim_dev_fd, int client_fd, void *pdata, in
         OpenDone.MessageHeader.MessageLength = htole32(sizeof(OpenDone));
         OpenDone.MessageHeader.TransactionId = htole32(TransactionId);
         OpenDone.Status = htole32(0);
-        non_block_write (client_fd, &OpenDone, sizeof(OpenDone));
+        write_all_until_deadline (client_fd, &OpenDone, sizeof(OpenDone));
         return 0;
     }
 
     /* transfer TransicationID to proxy transicationID and record in sender list */
     pRequest->TransactionId = htole32(TransactionId | (client_idx << TID_SHIFT));
     if (verbose) mbim_debug("REQ client_fd=%d, client_idx=%d, tid=%u\n",
-        cm_clients[client_idx].client_fd, cm_clients[client_idx].client_idx, TransactionId);
-    ret = non_block_write (mbim_dev_fd, pRequest, len);
+        cm_clients[i].client_fd, cm_clients[i].client_idx, TransactionId);
+    ret = write_all_until_deadline (mbim_dev_fd, pRequest, len);
     if (ret == len)
         return 0;
 
 error:
     return -1;
+}
+
+typedef struct {
+    int mbim_dev_fd;
+    CM_CLIENT_T *client;
+} MBIM_CLIENT_DISPATCH_T;
+
+static int dispatch_mbim_client_frame(const unsigned char *data, size_t length,
+    void *arg)
+{
+    MBIM_CLIENT_DISPATCH_T *dispatch = arg;
+
+    return handle_client_request(dispatch->mbim_dev_fd,
+        dispatch->client->client_fd, (void *)data, (int)length);
 }
 
 /*
@@ -261,8 +336,8 @@ static int handle_device_response(void *pdata, int len)
     /* unsocial/function error message */
     if (TransactionId == 0) {
         for (i = 0; i < CM_MAX_CLIENT; i++) {
-            if (cm_clients[i].client_fd > 0) {
-                non_block_write(cm_clients[i].client_fd, pResponse, len);
+            if (cm_clients[i].client_fd >= 0) {
+                write_all_until_deadline(cm_clients[i].client_fd, pResponse, len);
             }
         }
     }
@@ -271,12 +346,12 @@ static int handle_device_response(void *pdata, int len)
         int client_idx = (TransactionId >> TID_SHIFT);
 
         for (i = 0; i < CM_MAX_CLIENT; i++) {
-            if (cm_clients[i].client_idx == client_idx && cm_clients[i].client_fd > 0) {
+            if (cm_clients[i].client_idx == client_idx && cm_clients[i].client_fd >= 0) {
                 TransactionId &= TID_MASK;
                 pResponse->TransactionId = htole32(TransactionId);
                 if (verbose) mbim_debug("RSP client_fd=%d, client_idx=%d, tid=%u\n",
                     cm_clients[i].client_fd, cm_clients[i].client_idx, TransactionId);
-                non_block_write(cm_clients[i].client_fd, pResponse, len);
+                write_all_until_deadline(cm_clients[i].client_fd, pResponse, len);
                 break;
             }
         }
@@ -310,7 +385,7 @@ static int proxy_loop(int mbim_dev_fd)
             nevents++;
 
             for (i = 0; i < CM_MAX_CLIENT; i++) {
-                if (cm_clients[i].client_fd > 0) {
+                if (cm_clients[i].client_fd >= 0) {
                     pollfds[nevents].fd = cm_clients[i].client_fd;
                     pollfds[nevents].events = POLLIN;
                     pollfds[nevents].revents= 0;
@@ -354,10 +429,8 @@ static int proxy_loop(int mbim_dev_fd)
                         mbim_debug("%s read fd=%d, len=%d, errno: %d(%s)\n", __func__, fd, len, errno, strerror(errno));
                         if (fd == mbim_dev_fd)
                             goto error;
-                        else
-                            handle_client_disconnect(fd);
-
-                        return len;
+                        handle_client_disconnect(fd);
+                        continue;
                     }
 
                     if (fd == mbim_dev_fd) {
@@ -377,7 +450,22 @@ static int proxy_loop(int mbim_dev_fd)
                         }
                     }
                     else {
-                        handle_client_request(mbim_dev_fd, fd, cm_recv_buffer, len);
+                        MBIM_CLIENT_DISPATCH_T dispatch;
+
+                        for (i = 0; i < CM_MAX_CLIENT; i++) {
+                            if (cm_clients[i].client_fd == fd)
+                                break;
+                        }
+                        if (i == CM_MAX_CLIENT) {
+                            handle_client_disconnect(fd);
+                            continue;
+                        }
+                        dispatch.mbim_dev_fd = mbim_dev_fd;
+                        dispatch.client = &cm_clients[i];
+                        if (proxy_stream_feed(&cm_clients[i].input,
+                            cm_recv_buffer, (size_t)len,
+                            dispatch_mbim_client_frame, &dispatch) != 0)
+                            handle_client_disconnect(fd);
                     }
             }
         }
@@ -387,6 +475,7 @@ error:
     safe_close(mbim_server_fd);
     for (i = 0; i < CM_MAX_CLIENT; i++) {
         safe_close(cm_clients[i].client_fd);
+        proxy_stream_destroy(&cm_clients[i].input);
     }
 
     mbim_debug("%s exit\n", __func__);
@@ -415,6 +504,8 @@ int main(int argc, char **argv)
     int opt;
     char *optstr = "d:vh";
     const char *device = "/dev/cdc-wdm0";
+
+    signal(SIGPIPE, SIG_IGN);
 
     struct option options[] = {
         {"verbose", no_argument,        NULL, 'v'},
@@ -455,6 +546,8 @@ int main(int argc, char **argv)
         mbim_debug ("mbim_dev_fd=%d\n", mbim_dev_fd);
 
         memset(cm_clients, 0, sizeof(cm_clients));
+        for (optidx = 0; optidx < CM_MAX_CLIENT; optidx++)
+            cm_clients[optidx].client_fd = -1;
         mbim_send_open_msg(mbim_dev_fd, sizeof(cm_recv_buffer));
         proxy_loop(mbim_dev_fd);
         safe_close(mbim_dev_fd);

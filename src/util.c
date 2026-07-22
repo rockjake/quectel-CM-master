@@ -326,7 +326,7 @@ pid_t getpid_by_pdp(int pdp, const char *program_name)
     while ((entry = readdir(proc_dir)) != NULL) {
         char *pid_end;
         long parsed_pid;
-        char cmdline_path[64];
+        char cmdline_path[PATH_MAX];
         char cmdline[4096];
         ssize_t nread;
         int fd;
