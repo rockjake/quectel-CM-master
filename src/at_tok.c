@@ -25,7 +25,8 @@
 #include <stdlib.h>
 #include <stdarg.h>
 
-_Static_assert(sizeof(int) == sizeof(uint32_t), "hex output requires 32-bit int");
+_Static_assert(sizeof(int) == sizeof(uint32_t),
+	       "hex output requires 32-bit int");
 
 /**
  * Starts tokenizing an AT response string
@@ -34,65 +35,66 @@ _Static_assert(sizeof(int) == sizeof(uint32_t), "hex output requires 32-bit int"
  */
 int at_tok_start(char **p_cur)
 {
-    if (*p_cur == NULL) {
-        return -1;
-    }
+	if (*p_cur == NULL) {
+		return -1;
+	}
 
-    // skip prefix
-    // consume "^[^:]:"
+	// skip prefix
+	// consume "^[^:]:"
 
-    *p_cur = strchr(*p_cur, ':');
+	*p_cur = strchr(*p_cur, ':');
 
-    if (*p_cur == NULL) {
-        return -1;
-    }
+	if (*p_cur == NULL) {
+		return -1;
+	}
 
-    (*p_cur)++;
+	(*p_cur)++;
 
-    return 0;
+	return 0;
 }
 
 static void skipWhiteSpace(char **p_cur)
 {
-    if (*p_cur == NULL) return;
+	if (*p_cur == NULL)
+		return;
 
-    while (**p_cur != '\0' && isspace(**p_cur)) {
-        (*p_cur)++;
-    }
+	while (**p_cur != '\0' && isspace(**p_cur)) {
+		(*p_cur)++;
+	}
 }
 
 static void skipNextComma(char **p_cur)
 {
-    if (*p_cur == NULL) return;
+	if (*p_cur == NULL)
+		return;
 
-    while (**p_cur != '\0' && **p_cur != ',') {
-        (*p_cur)++;
-    }
+	while (**p_cur != '\0' && **p_cur != ',') {
+		(*p_cur)++;
+	}
 
-    if (**p_cur == ',') {
-        (*p_cur)++;
-    }
+	if (**p_cur == ',') {
+		(*p_cur)++;
+	}
 }
 
-static char * nextTok(char **p_cur)
+static char *nextTok(char **p_cur)
 {
-    char *ret = NULL;
+	char *ret = NULL;
 
-    skipWhiteSpace(p_cur);
+	skipWhiteSpace(p_cur);
 
-    if (*p_cur == NULL) {
-        ret = NULL;
-    } else if (**p_cur == '"') {
-        (*p_cur)++;
-        ret = strsep(p_cur, "\"");
-        skipNextComma(p_cur);
-    } else {
-        ret = strsep(p_cur, ",");
-    }
+	if (*p_cur == NULL) {
+		ret = NULL;
+	} else if (**p_cur == '"') {
+		(*p_cur)++;
+		ret = strsep(p_cur, "\"");
+		skipNextComma(p_cur);
+	} else {
+		ret = strsep(p_cur, ",");
+	}
 
-    return ret;
+	return ret;
 }
-
 
 /**
  * Parses the next integer in the AT response line and places it in *p_out
@@ -102,52 +104,55 @@ static char * nextTok(char **p_cur)
  * "is_unsigned" selects unsigned parsing
  */
 
-static int at_tok_nextint_base(char **p_cur, int *p_out, int base, int is_unsigned)
+static int at_tok_nextint_base(char **p_cur, int *p_out, int base,
+			       int is_unsigned)
 {
-    char *ret;
+	char *ret;
 
-    if (*p_cur == NULL) {
-        return -1;
-    }
+	if (*p_cur == NULL) {
+		return -1;
+	}
 
-    ret = nextTok(p_cur);
+	ret = nextTok(p_cur);
 
-    if (ret == NULL) {
-        return -1;
-    } else {
-        char *end;
+	if (ret == NULL) {
+		return -1;
+	} else {
+		char *end;
 
-        errno = 0;
-        if (is_unsigned) {
-            char *unsigned_number = ret;
-            uint32_t unsigned_bits;
-            unsigned long unsigned_value;
+		errno = 0;
+		if (is_unsigned) {
+			char *unsigned_number = ret;
+			uint32_t unsigned_bits;
+			unsigned long unsigned_value;
 
-            while (isspace((unsigned char)*unsigned_number))
-                unsigned_number++;
-            if (*unsigned_number == '+' || *unsigned_number == '-')
-                return -1;
+			while (isspace((unsigned char)*unsigned_number))
+				unsigned_number++;
+			if (*unsigned_number == '+' || *unsigned_number == '-')
+				return -1;
 
-            unsigned_value = strtoul(unsigned_number, &end, base);
+			unsigned_value = strtoul(unsigned_number, &end, base);
 
-            while (isspace((unsigned char)*end))
-                end++;
-            if (end == unsigned_number || *end != '\0' || errno == ERANGE || unsigned_value > UINT32_MAX)
-                return -1;
-            unsigned_bits = (uint32_t)unsigned_value;
-            memcpy(p_out, &unsigned_bits, sizeof(unsigned_bits));
-        } else {
-            long value = strtol(ret, &end, base);
+			while (isspace((unsigned char)*end))
+				end++;
+			if (end == unsigned_number || *end != '\0' ||
+			    errno == ERANGE || unsigned_value > UINT32_MAX)
+				return -1;
+			unsigned_bits = (uint32_t)unsigned_value;
+			memcpy(p_out, &unsigned_bits, sizeof(unsigned_bits));
+		} else {
+			long value = strtol(ret, &end, base);
 
-            while (isspace((unsigned char)*end))
-                end++;
-            if (end == ret || *end != '\0' || errno == ERANGE || value < INT_MIN || value > INT_MAX)
-                return -1;
-            *p_out = (int)value;
-        }
-    }
+			while (isspace((unsigned char)*end))
+				end++;
+			if (end == ret || *end != '\0' || errno == ERANGE ||
+			    value < INT_MIN || value > INT_MAX)
+				return -1;
+			*p_out = (int)value;
+		}
+	}
 
-    return 0;
+	return 0;
 }
 
 /**
@@ -158,7 +163,7 @@ static int at_tok_nextint_base(char **p_cur, int *p_out, int base, int is_unsign
  */
 int at_tok_nextint(char **p_cur, int *p_out)
 {
-    return at_tok_nextint_base(p_cur, p_out, 10, 0);
+	return at_tok_nextint_base(p_cur, p_out, 10, 0);
 }
 
 /**
@@ -169,141 +174,150 @@ int at_tok_nextint(char **p_cur, int *p_out)
  */
 int at_tok_nexthexint(char **p_cur, int *p_out)
 {
-    return at_tok_nextint_base(p_cur, p_out, 16, 1);
+	return at_tok_nextint_base(p_cur, p_out, 16, 1);
 }
 
 int at_tok_nextbool(char **p_cur, char *p_out)
 {
-    int ret;
-    int result;
+	int ret;
+	int result;
 
-    ret = at_tok_nextint(p_cur, &result);
+	ret = at_tok_nextint(p_cur, &result);
 
-    if (ret < 0) {
-        return -1;
-    }
+	if (ret < 0) {
+		return -1;
+	}
 
-    // booleans should be 0 or 1
-    if (!(result == 0 || result == 1)) {
-        return -1;
-    }
+	// booleans should be 0 or 1
+	if (!(result == 0 || result == 1)) {
+		return -1;
+	}
 
-    if (p_out != NULL) {
-        *p_out = (char)result;
-    }
+	if (p_out != NULL) {
+		*p_out = (char)result;
+	}
 
-    return ret;
+	return ret;
 }
 
 int at_tok_nextstr(char **p_cur, char **p_out)
 {
-    if (*p_cur == NULL) {
-        return -1;
-    }
+	if (*p_cur == NULL) {
+		return -1;
+	}
 
-    *p_out = nextTok(p_cur);
+	*p_out = nextTok(p_cur);
 
-    return 0;
+	return 0;
 }
 
 /** returns 1 on "has more tokens" and 0 if no */
 int at_tok_hasmore(char **p_cur)
 {
-    return ! (*p_cur == NULL || **p_cur == '\0');
+	return !(*p_cur == NULL || **p_cur == '\0');
 }
 
 int at_tok_count(const char *in_line)
 {
-    int commas = 0;
-    const char *p;
+	int commas = 0;
+	const char *p;
 
-    if (!in_line)
-        return 0;
+	if (!in_line)
+		return 0;
 
-    for (p = in_line; *p != '\0' ; p++) {
-        if (*p == ',') commas++;
-    }
+	for (p = in_line; *p != '\0'; p++) {
+		if (*p == ',')
+			commas++;
+	}
 
-    return commas;
+	return commas;
 }
 
 //fmt: d ~ int, x ~ hexint, b ~ bool, s ~ str
 int at_tok_scanf(const char *in_line, const char *fmt, ...)
 {
-    size_t line_len;
-    int n = 0;
-    int err;
-    va_list ap;
-    const char *p = fmt;
-    void *d;
-    void *dump;
-    static char s_line[1024];
-    char *line = s_line;
+	size_t line_len;
+	int n = 0;
+	int err;
+	va_list ap;
+	const char *p = fmt;
+	void *d;
+	void *dump;
+	static char s_line[1024];
+	char *line = s_line;
 
-    if (!in_line)
-        return 0;
+	if (!in_line)
+		return 0;
 
-    line_len = strlen(in_line);
-    if (line_len >= sizeof(s_line))
-        return 0;
-    memcpy(s_line, in_line, line_len + 1);
+	line_len = strlen(in_line);
+	if (line_len >= sizeof(s_line))
+		return 0;
+	memcpy(s_line, in_line, line_len + 1);
 
-    va_start(ap, fmt);
+	va_start(ap, fmt);
 
-    err = at_tok_start(&line);
-    if (err < 0) goto error;
+	err = at_tok_start(&line);
+	if (err < 0)
+		goto error;
 
-    for (; *p; p++) {
-        if (*p == ',' || *p == ' ')
-            continue;
+	for (; *p; p++) {
+		if (*p == ',' || *p == ' ')
+			continue;
 
-        if (*p != '%') {
-            goto error;
-        }
-        p++;
+		if (*p != '%') {
+			goto error;
+		}
+		p++;
 
-        d = va_arg(ap, void *);
-        if (!d)
-            d = &dump;
+		d = va_arg(ap, void *);
+		if (!d)
+			d = &dump;
 
-        if (!at_tok_hasmore(&line))
-            break;
-        
-        if (*line == '-' && *(line + 1) == ',') {
-            line += 2;
-            n++;
-            if (*p == 'd')
-                *(int *)d = -1;
-            continue;
-         }
+		if (!at_tok_hasmore(&line))
+			break;
 
-        switch(*p) {
-            case 'd':
-                err = at_tok_nextint(&line, (int *)d);
-                if (err < 0) goto error;
-           break;
-            case 'x':
-                err = at_tok_nexthexint(&line, (int *)d);
-                if (err < 0) goto error;
-            break;
-            case 'b':
-                err = at_tok_nextbool(&line, (char *)d);
-                if (err < 0) goto error;
-            break;
-            case 's':
-                err = at_tok_nextstr(&line, (char **)d); //if strdup(line), here return free memory to caller
-                if (err < 0) goto error;
-            break;
-            default:
-                goto error;
-            break;
-        }
+		if (*line == '-' && *(line + 1) == ',') {
+			line += 2;
+			n++;
+			if (*p == 'd')
+				*(int *)d = -1;
+			continue;
+		}
 
-        n++;
-    }
+		switch (*p) {
+		case 'd':
+			err = at_tok_nextint(&line, (int *)d);
+			if (err < 0)
+				goto error;
+			break;
+		case 'x':
+			err = at_tok_nexthexint(&line, (int *)d);
+			if (err < 0)
+				goto error;
+			break;
+		case 'b':
+			err = at_tok_nextbool(&line, (char *)d);
+			if (err < 0)
+				goto error;
+			break;
+		case 's':
+			err = at_tok_nextstr(
+				&line,
+				(char **)
+					d); //if strdup(line), here return free memory to caller
+			if (err < 0)
+				goto error;
+			break;
+		default:
+			goto error;
+			break;
+		}
+
+		n++;
+	}
 
 error:
-    va_end(ap);
-    //free(line);
-    return n;
+	va_end(ap);
+	//free(line);
+	return n;
 }
